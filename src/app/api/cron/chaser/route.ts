@@ -221,7 +221,6 @@ export async function GET(request: NextRequest) {
         invoice_id: inv.id,
         channel: 'email',
         template_tier: tier,
-        template_used: `sweep_${tier}`,
         recipient: clientEmail,
         subject: emailPayload.subject,
         provider_message_id: sendResult?.id ?? null,

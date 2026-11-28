@@ -152,7 +152,6 @@ export async function POST(request: NextRequest) {
       invoice_id: invoice.id,
       channel: 'email',
       template_tier: tier,
-      template_used: `manual_${tier}`,
       recipient: clientEmail,
       subject: emailContent.subject,
       provider_message_id: sendResult?.id ?? null,
