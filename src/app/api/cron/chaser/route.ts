@@ -3,6 +3,7 @@ import { Resend } from 'resend';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { getDaysOverdue, getTodayIsoDate } from '@/lib/formatters';
 import { buildEscalationEmail, determineEscalationTier } from '@/lib/emailTemplates';
+import type { ReminderTier } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
 
@@ -167,7 +168,7 @@ export async function GET(request: NextRequest) {
         continue;
       }
 
-      const tier = determineEscalationTier(daysOverdue);
+      const tier = determineEscalationTier(daysOverdue) as ReminderTier | null;
       if (!tier) {
         summary.skipped_not_due += 1;
         continue;
@@ -196,7 +197,7 @@ export async function GET(request: NextRequest) {
         payUrl,
       });
 
-      const { error: sendError } = await resend.emails.send({
+      const { data: sendResult, error: sendError } = await resend.emails.send({
         from: fromEmail,
         to: [clientEmail],
         subject: emailPayload.subject,
@@ -218,7 +219,12 @@ export async function GET(request: NextRequest) {
       const { error: logError } = await supabaseAdmin.from('reminder_logs').insert({
         organization_id: targetOrgId,
         invoice_id: inv.id,
+        channel: 'email',
+        template_tier: tier,
         template_used: `sweep_${tier}`,
+        recipient: clientEmail,
+        subject: emailPayload.subject,
+        provider_message_id: sendResult?.id ?? null,
         status: 'sent',
         sent_at: nowIso,
       });

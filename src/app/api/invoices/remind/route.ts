@@ -3,6 +3,7 @@ import { Resend } from 'resend';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { getDaysOverdue } from '@/lib/formatters';
 import { buildEscalationEmail, determineEscalationTier } from '@/lib/emailTemplates';
+import type { ReminderTier } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
 
@@ -114,7 +115,8 @@ export async function POST(request: NextRequest) {
     ).replace(/\/$/, '');
 
     const daysOverdue = getDaysOverdue(invoice.due_date);
-    const tier = determineEscalationTier(daysOverdue) ?? 'manual';
+    const tier: ReminderTier =
+      (determineEscalationTier(daysOverdue) as ReminderTier | null) ?? 'manual';
     const payUrl = `${appUrl}/pay/${invoice.id}`;
 
     const emailContent = buildEscalationEmail({
@@ -148,7 +150,12 @@ export async function POST(request: NextRequest) {
     const { error: logError } = await supabaseAdmin.from('reminder_logs').insert({
       organization_id: targetOrgId,
       invoice_id: invoice.id,
+      channel: 'email',
+      template_tier: tier,
       template_used: `manual_${tier}`,
+      recipient: clientEmail,
+      subject: emailContent.subject,
+      provider_message_id: sendResult?.id ?? null,
       status: 'sent',
       sent_at: nowIso,
     });
