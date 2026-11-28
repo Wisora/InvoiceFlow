@@ -1249,12 +1249,14 @@ export default function DashboardPage() {
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[680px] text-left text-xs">
+                <table className="w-full min-w-[920px] text-left text-xs">
                   <thead className="border-b border-slate-800/80 bg-slate-950/50 text-slate-400">
                     <tr>
                       <th className="px-5 py-3 font-medium">Sent At</th>
                       <th className="px-5 py-3 font-medium">Invoice</th>
-                      <th className="px-5 py-3 font-medium">Template</th>
+                      <th className="px-5 py-3 font-medium">Recipient</th>
+                      <th className="px-5 py-3 font-medium">Escalation Tier</th>
+                      <th className="px-5 py-3 font-medium">Subject</th>
                       <th className="px-5 py-3 font-medium">Status</th>
                     </tr>
                   </thead>
@@ -1267,8 +1269,14 @@ export default function DashboardPage() {
                         <td className="px-5 py-3.5 font-mono font-medium text-slate-100">
                           {log.invoice?.invoice_number ?? log.invoice_id}
                         </td>
+                        <td className="px-5 py-3.5 text-slate-300">
+                          {log.recipient || '—'}
+                        </td>
                         <td className="px-5 py-3.5 font-mono text-[11px] text-slate-300">
-                          {log.template_used}
+                          {log.template_tier || '—'}
+                        </td>
+                        <td className="px-5 py-3.5 max-w-[260px] truncate text-slate-300">
+                          {log.subject || '—'}
                         </td>
                         <td className="px-5 py-3.5">
                           <span
@@ -1299,9 +1307,10 @@ export default function DashboardPage() {
       {organization && (
         <>
           <CreateInvoiceModal
-            isOpen={showCreateModal}
+            open={showCreateModal}
             onClose={() => setShowCreateModal(false)}
-            organization={organization}
+            organizationId={organization.id}
+            defaultCurrency={organization.default_currency}
             clients={clients}
             onCreated={async () => {
               pushToast('success', 'Invoice created.');
@@ -1310,14 +1319,12 @@ export default function DashboardPage() {
           />
 
           <CsvImportModal
-            isOpen={showCsvModal}
+            open={showCsvModal}
             onClose={() => setShowCsvModal(false)}
-            organization={organization}
-            onImported={async (count) => {
-              pushToast(
-                'success',
-                `Imported ${count} invoice${count === 1 ? '' : 's'} from CSV.`
-              );
+            organizationId={organization.id}
+            existingClients={clients}
+            onImported={async () => {
+              pushToast('success', 'Invoices imported from CSV.');
               await loadWorkspaceData();
             }}
           />
