@@ -90,69 +90,63 @@ export default function CreateInvoiceModal({
       return;
     }
 
+    if ((clientMode === 'new' || !selectedClientId) && (!clientName.trim() || !clientEmail.trim())) {
+      setError('Client name and email are required.');
+      return;
+    }
+
     setSubmitting(true);
 
     try {
-      let resolvedClientId = selectedClientId;
-      let createdClient: Client | undefined;
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      if (!token) {
+        setError('Your session expired. Please sign in again.');
+        setSubmitting(false);
+        return;
+      }
 
-      if (clientMode === 'new' || !resolvedClientId) {
-        if (!clientName.trim() || !clientEmail.trim()) {
-          setError('Client name and email are required.');
-          setSubmitting(false);
-          return;
-        }
-
-        const { data: newClient, error: clientErr } = await supabase
-          .from('clients')
-          .insert({
-            organization_id: organizationId,
+      const res = await fetch('/api/invoices', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          organizationId,
+          clientMode,
+          clientId: selectedClientId,
+          newClient: {
             name: clientName.trim(),
             company: clientCompany.trim() || null,
             email: clientEmail.trim(),
             phone: clientPhone.trim() || null,
-            reliability_label: 'On-Time',
-          })
-          .select('*')
-          .single();
+          },
+          invoiceNumber: invoiceNumber.trim(),
+          description: description.trim(),
+          currency: currency.toUpperCase(),
+          status,
+          issueDate,
+          dueDate,
+          lineItems,
+        }),
+      });
 
-        if (clientErr) throw clientErr;
-        createdClient = newClient as Client;
-        resolvedClientId = createdClient.id;
+      const payload = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        client?: Client;
+        invoice?: Invoice;
+      };
+
+      if (!res.ok || !payload.invoice) {
+        setError(payload.error || 'Failed to create invoice.');
+        return;
       }
 
-      const sanitizedItems = lineItems.filter(
-        (li) => li.description.trim() && Number(li.quantity) > 0 && Number(li.unit_price) > 0
-      );
-
-      const effectiveStatus =
-        status === 'sent' && dueDate < getTodayIsoDate() ? 'overdue' : status;
-
-      const { data: newInvoice, error: invErr } = await supabase
-        .from('invoices')
-        .insert({
-          organization_id: organizationId,
-          client_id: resolvedClientId,
-          invoice_number: invoiceNumber.trim(),
-          description: description.trim(),
-          line_items:
-            sanitizedItems.length > 0
-              ? sanitizedItems
-              : [{ description: description.trim(), quantity: 1, unit_price: totalAmount }],
-          amount: Number(totalAmount.toFixed(2)),
-          currency: currency.toUpperCase(),
-          status: effectiveStatus,
-          issue_date: issueDate,
-          due_date: dueDate,
-        })
-        .select('*, client:clients(*)')
-        .single();
-
-      if (invErr) throw invErr;
-
       onCreated({
-        client: createdClient,
-        invoice: newInvoice as Invoice,
+        client: payload.client,
+        invoice: payload.invoice,
       });
       onClose();
     } catch (err) {

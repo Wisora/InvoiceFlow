@@ -3,6 +3,8 @@ import { Resend } from 'resend';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { getDaysOverdue } from '@/lib/formatters';
 import { buildEscalationEmail, determineEscalationTier } from '@/lib/emailTemplates';
+import { evaluateReminderAccess } from '@/lib/plan-enforcement';
+import type { PlanTier } from '@/lib/paystack-plans';
 import type { ReminderTier } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
@@ -15,6 +17,8 @@ interface JoinedOrganization {
   id: string;
   name: string;
   owner_id: string;
+  plan_tier?: PlanTier | null;
+  subscription_status?: string | null;
 }
 
 interface JoinedClient {
@@ -62,7 +66,7 @@ export async function POST(request: NextRequest) {
         status,
         due_date,
         client:clients(id, name, email),
-        organization:organizations(id, name, owner_id)
+        organization:organizations(id, name, owner_id, plan_tier, subscription_status)
       `
       )
       .eq('id', invoiceId)
@@ -87,6 +91,25 @@ export async function POST(request: NextRequest) {
 
     if (!org || org.owner_id !== userData.user.id) {
       return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
+    }
+
+    const reminderAccess = evaluateReminderAccess({
+      org: {
+        id: org.id,
+        plan_tier: org.plan_tier,
+        subscription_status: org.subscription_status,
+      },
+      mode: 'manual',
+    });
+
+    if (!reminderAccess.allowed) {
+      return NextResponse.json(
+        {
+          error: reminderAccess.message || 'Subscription plan does not allow sending reminders.',
+          code: reminderAccess.code,
+        },
+        { status: 403 }
+      );
     }
 
     const clientEmail = client?.email?.trim();

@@ -49,6 +49,7 @@ import {
 } from '@/lib/reminderLogClearStorage';
 import {
   PAYSTACK_PLANS,
+  type BillingInterval,
   type PlanTier,
 } from '@/lib/paystack-plans';
 import type {
@@ -75,6 +76,9 @@ interface ToastState {
 type OrganizationWithBilling = Organization & {
   plan_tier?: PlanTier | null;
   subscription_status?: string | null;
+  billing_interval?: BillingInterval | null;
+  paystack_customer_code?: string | null;
+  paystack_subscription_code?: string | null;
 };
 
 function DashboardContent() {
@@ -82,6 +86,7 @@ function DashboardContent() {
   const searchParams = useSearchParams();
 
   const [loading, setLoading] = useState(true);
+  const [refreshingStatus, setRefreshingStatus] = useState(false);
   const [userEmail, setUserEmail] = useState<string>('');
   const [organization, setOrganization] = useState<OrganizationWithBilling | null>(null);
   const [clients, setClients] = useState<Client[]>([]);
@@ -91,6 +96,10 @@ function DashboardContent() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('invoices');
   const [statusFilter, setStatusFilter] = useState<InvoiceFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+
+  // Tracks checkout verification & active confirmation banner states
+  const [verifyingCheckout, setVerifyingCheckout] = useState(false);
+  const [showConfirmedBanner, setShowConfirmedBanner] = useState(false);
 
   // Client-side localStorage clear state for Reminder Log view (never deletes DB rows)
   const [clearedAt, setClearedAt] = useState<string | null>(null);
@@ -124,13 +133,13 @@ function DashboardContent() {
     }, 5000);
   }, []);
 
-  const loadWorkspaceData = useCallback(async () => {
+  const loadWorkspaceData = useCallback(async (): Promise<OrganizationWithBilling | null> => {
     if (!isSupabaseConfigured) {
       setLoadError(
         'Supabase environment variables are not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY to connect your workspace.'
       );
       setLoading(false);
-      return;
+      return null;
     }
 
     setLoadError(null);
@@ -140,7 +149,7 @@ function DashboardContent() {
       const user = sessionData.session?.user;
       if (!user) {
         router.replace('/login');
-        return;
+        return null;
       }
 
       setUserEmail(user.email ?? '');
@@ -205,13 +214,34 @@ function DashboardContent() {
       setClients((clientsRes.data ?? []) as Client[]);
       setInvoices((invoicesRes.data ?? []) as Invoice[]);
       setReminderLogs((logsRes.data ?? []) as ReminderLog[]);
+
+      return typedOrg;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load dashboard data.';
       setLoadError(msg);
+      return null;
     } finally {
       setLoading(false);
     }
   }, [router]);
+
+  const clearBillingQueryParams = useCallback(() => {
+    router.replace('/dashboard?tab=billing', { scroll: false });
+  }, [router]);
+
+  const handleRefreshSubscriptionStatus = useCallback(async () => {
+    setRefreshingStatus(true);
+    try {
+      const latestOrg = await loadWorkspaceData();
+      if (latestOrg?.subscription_status === 'active' && latestOrg?.plan_tier) {
+        setVerifyingCheckout(false);
+        setShowConfirmedBanner(true);
+        clearBillingQueryParams();
+      }
+    } finally {
+      setRefreshingStatus(false);
+    }
+  }, [loadWorkspaceData, clearBillingQueryParams]);
 
   useEffect(() => {
     loadWorkspaceData();
@@ -228,20 +258,58 @@ function DashboardContent() {
 
     if (statusParam === 'verifying') {
       setActiveTab('billing');
-      pushToast(
-        'success',
-        'Payment received by Paystack! Your subscription tier updates automatically as soon as the webhook confirms.'
-      );
-      loadWorkspaceData();
+      setVerifyingCheckout(true);
+      loadWorkspaceData().then((latestOrg) => {
+        if (latestOrg?.subscription_status === 'active' && latestOrg?.plan_tier) {
+          setVerifyingCheckout(false);
+          setShowConfirmedBanner(true);
+          clearBillingQueryParams();
+        }
+      });
     }
-  }, [searchParams, pushToast, loadWorkspaceData]);
+  }, [searchParams, loadWorkspaceData, clearBillingQueryParams]);
+
+  // Brief automatic poll (up to 5 checks every 2s) while verifying checkout return
+  useEffect(() => {
+    if (!verifyingCheckout) return;
+
+    let attempts = 0;
+    const maxAttempts = 5;
+
+    const timer = setInterval(async () => {
+      attempts += 1;
+      const latestOrg = await loadWorkspaceData();
+
+      if (latestOrg?.subscription_status === 'active' && latestOrg?.plan_tier) {
+        setVerifyingCheckout(false);
+        setShowConfirmedBanner(true);
+        clearBillingQueryParams();
+        clearInterval(timer);
+        return;
+      }
+
+      if (attempts >= maxAttempts) {
+        clearInterval(timer);
+      }
+    }, 2000);
+
+    return () => clearInterval(timer);
+  }, [verifyingCheckout, loadWorkspaceData, clearBillingQueryParams]);
 
   // Resolve current plan definition & feature limits
   const activePlan = useMemo(() => {
     const tier = organization?.plan_tier;
     if (!tier) return null;
-    return PAYSTACK_PLANS.find((p) => p.tier === tier) ?? null;
-  }, [organization?.plan_tier]);
+    return (
+      PAYSTACK_PLANS.find(
+        (p) =>
+          p.tier === tier &&
+          p.interval === (organization?.billing_interval || 'monthly')
+      ) ??
+      PAYSTACK_PLANS.find((p) => p.tier === tier) ??
+      null
+    );
+  }, [organization?.plan_tier, organization?.billing_interval]);
 
   // Dynamically compute each client's reliability label from historical invoice payment dates
   const clientReliabilityMap = useMemo(() => {
@@ -263,19 +331,24 @@ function DashboardContent() {
     return labels;
   }, [clients, invoices]);
 
-  // Compute KPI metrics
+  // Compute KPI metrics & active/unpaid invoice counts
   const kpis = useMemo(() => {
     const now = new Date();
     const currentMonth = now.getMonth();
     const currentYear = now.getFullYear();
     const todayIso = getTodayIsoDate();
-    const forecastCutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 14);
+    const forecastCutoff = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() + 14
+    );
     const forecastCutoffIso = `${forecastCutoff.getFullYear()}-${String(
       forecastCutoff.getMonth() + 1
     ).padStart(2, '0')}-${String(forecastCutoff.getDate()).padStart(2, '0')}`;
 
     let totalOutstanding = 0;
     let outstandingCount = 0;
+    let activeInvoiceCount = 0;
     let overdueAmount = 0;
     let overdueCount = 0;
     let collectedThisMonth = 0;
@@ -287,6 +360,14 @@ function DashboardContent() {
       const amt = Number(inv.amount) || 0;
       const effectiveStatus = getEffectiveInvoiceStatus(inv);
 
+      if (
+        effectiveStatus === 'draft' ||
+        effectiveStatus === 'sent' ||
+        effectiveStatus === 'overdue'
+      ) {
+        activeInvoiceCount += 1;
+      }
+
       if (effectiveStatus === 'sent' || effectiveStatus === 'overdue') {
         totalOutstanding += amt;
         outstandingCount += 1;
@@ -296,8 +377,9 @@ function DashboardContent() {
           overdueCount += 1;
         }
 
-        // 14-Day Cash Forecast includes non-disputed unpaid invoices due or promised within 14 days
-        const hasDispute = Boolean(inv.dispute_note && inv.dispute_note.trim().length > 0);
+        const hasDispute = Boolean(
+          inv.dispute_note && inv.dispute_note.trim().length > 0
+        );
         if (!hasDispute) {
           const expectedDate = inv.promised_pay_date || inv.due_date;
           if (expectedDate <= forecastCutoffIso && expectedDate >= todayIso) {
@@ -325,6 +407,7 @@ function DashboardContent() {
     return {
       totalOutstanding,
       outstandingCount,
+      activeInvoiceCount,
       overdueAmount,
       overdueCount,
       collectedThisMonth,
@@ -339,7 +422,9 @@ function DashboardContent() {
 
     return invoices.filter((inv) => {
       const effectiveStatus = getEffectiveInvoiceStatus(inv);
-      const hasDispute = Boolean(inv.dispute_note && inv.dispute_note.trim().length > 0);
+      const hasDispute = Boolean(
+        inv.dispute_note && inv.dispute_note.trim().length > 0
+      );
 
       if (statusFilter === 'disputed' && !hasDispute) return false;
       if (
@@ -364,23 +449,24 @@ function DashboardContent() {
     });
   }, [invoices, searchQuery, statusFilter]);
 
-  // Filter reminder logs locally when user clicks "Clear Log" while keeping rows in Supabase
   const visibleReminderLogs = useMemo(() => {
     if (showClearedLogs || !clearedAt) return reminderLogs;
     const cutoffMs = new Date(clearedAt).getTime();
     if (Number.isNaN(cutoffMs)) return reminderLogs;
-    return reminderLogs.filter((log) => new Date(log.sent_at).getTime() > cutoffMs);
+    return reminderLogs.filter(
+      (log) => new Date(log.sent_at).getTime() > cutoffMs
+    );
   }, [reminderLogs, clearedAt, showClearedLogs]);
 
   function handleOpenCreateInvoice() {
     if (
       activePlan?.limits.maxActiveInvoices !== null &&
       activePlan?.limits.maxActiveInvoices !== undefined &&
-      kpis.outstandingCount >= activePlan.limits.maxActiveInvoices
+      kpis.activeInvoiceCount >= activePlan.limits.maxActiveInvoices
     ) {
       pushToast(
         'error',
-        `Your ${activePlan.name} plan allows up to ${activePlan.limits.maxActiveInvoices} active invoices. Upgrade to Growth or Scale for higher limits.`
+        `Your ${activePlan.name} plan allows up to ${activePlan.limits.maxActiveInvoices} active invoices (${kpis.activeInvoiceCount} currently active). Upgrade in Billing & Plans for higher capacity.`
       );
       setActiveTab('billing');
       return;
@@ -392,7 +478,7 @@ function DashboardContent() {
     if (activePlan && !activePlan.limits.csvImport) {
       pushToast(
         'error',
-        'Bulk CSV imports are included on Growth and Scale plans. Upgrade below to unlock CSV imports.'
+        `Bulk CSV imports are available on Growth and Scale plans. Upgrade from ${activePlan.name} in Billing & Plans.`
       );
       setActiveTab('billing');
       return;
@@ -573,7 +659,10 @@ function DashboardContent() {
       pushToast('success', 'Client added to directory.');
       await loadWorkspaceData();
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Failed to add client.');
+      pushToast(
+        'error',
+        err instanceof Error ? err.message : 'Failed to add client.'
+      );
     } finally {
       setSavingClient(false);
     }
@@ -583,10 +672,16 @@ function DashboardContent() {
     const url = `${window.location.origin}/pay/${invoiceId}`;
     navigator.clipboard.writeText(url);
     setCopiedId(invoiceId);
-    setTimeout(() => setCopiedId((prev) => (prev === invoiceId ? null : prev)), 2000);
+    setTimeout(
+      () => setCopiedId((prev) => (prev === invoiceId ? null : prev)),
+      2000
+    );
   }
 
   const baseCurrency = organization?.default_currency || 'ZAR';
+  const isSubscriptionActive =
+    organization?.subscription_status === 'active' &&
+    Boolean(organization?.plan_tier);
 
   return (
     <div className="min-h-screen">
@@ -709,6 +804,94 @@ function DashboardContent() {
           </div>
         )}
 
+        {/* Subscription Confirmation / Verifying / Past-Due Banner */}
+        {verifyingCheckout && !isSubscriptionActive && (
+          <div
+            role="status"
+            className="flex flex-col justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-5 py-4 text-xs text-amber-100 sm:flex-row sm:items-center"
+          >
+            <div className="flex items-start gap-3">
+              <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-amber-300" />
+              <div>
+                <p className="font-semibold text-amber-50">
+                  Confirming your Paystack subscription...
+                </p>
+                <p className="mt-0.5 text-amber-200/85">
+                  Checkout completed—waiting for the Paystack webhook to update your workspace plan in Supabase.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleRefreshSubscriptionStatus}
+                disabled={refreshingStatus}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-400/15 px-3.5 py-2 font-semibold text-amber-100 transition-colors hover:bg-amber-400/25 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${refreshingStatus ? 'animate-spin' : ''}`}
+                />
+                <span>{refreshingStatus ? 'Checking...' : 'Refresh Status'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {showConfirmedBanner && isSubscriptionActive && (
+          <div
+            role="status"
+            className="flex flex-col justify-between gap-3 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-5 py-4 text-xs text-emerald-100 sm:flex-row sm:items-center"
+          >
+            <div className="flex items-start gap-3">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+              <div>
+                <p className="font-semibold text-emerald-50">
+                  Subscription active: {organization?.plan_tier?.toUpperCase()}
+                  {organization?.billing_interval
+                    ? ` (${organization.billing_interval})`
+                    : ''}
+                </p>
+                <p className="mt-0.5 text-emerald-200/85">
+                  Your workspace plan is confirmed and active. Automated chasing and plan limits are enabled.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowConfirmedBanner(false)}
+              className="self-end rounded-lg px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/15 hover:text-white sm:self-center"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {organization?.subscription_status === 'past_due' && (
+          <div
+            role="alert"
+            className="flex flex-col justify-between gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-5 py-4 text-xs text-rose-100 sm:flex-row sm:items-center"
+          >
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <div>
+                <p className="font-semibold text-rose-50">
+                  Subscription renewal payment past due
+                </p>
+                <p className="mt-0.5 text-rose-200/85">
+                  Your latest Paystack renewal failed. Review your subscription in Billing &amp; Plans to keep uninterrupted access.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('billing')}
+              className="rounded-xl border border-rose-400/40 bg-rose-400/15 px-3.5 py-2 font-semibold text-rose-100 transition-colors hover:bg-rose-400/25 shrink-0"
+            >
+              Manage Billing
+            </button>
+          </div>
+        )}
+
         {/* Workspace Sub-header & Utility Toolbar */}
         <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
           <div>
@@ -723,9 +906,21 @@ function DashboardContent() {
               >
                 <Sparkles className="h-3 w-3 text-emerald-400" />
                 <span className="capitalize">
-                  {organization?.plan_tier ? `${organization.plan_tier} Plan` : 'Select Plan'}
+                  {organization?.plan_tier
+                    ? `${organization.plan_tier} Plan${
+                        organization.billing_interval
+                          ? ` · ${organization.billing_interval}`
+                          : ''
+                      }`
+                    : 'Select Plan'}
                 </span>
               </button>
+              {activePlan?.limits.maxActiveInvoices != null && (
+                <span className="rounded-full border border-slate-800/90 bg-slate-950/60 px-2.5 py-0.5 text-[11px] text-slate-400 tabular-nums">
+                  {kpis.activeInvoiceCount} / {activePlan.limits.maxActiveInvoices}{' '}
+                  active invoices
+                </span>
+              )}
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-400">
               <span>{clients.length} active clients</span>
@@ -764,28 +959,34 @@ function DashboardContent() {
 
         {/* Mobile Tab Switcher */}
         <div className="grid grid-cols-4 gap-1 rounded-xl border border-slate-800/80 bg-slate-900/60 p-1 md:hidden">
-          {(['invoices', 'clients', 'logs', 'billing'] as WorkspaceTab[]).map((tab) => (
-            <button
-              key={tab}
-              type="button"
-              onClick={() => setActiveTab(tab)}
-              className={`rounded-lg py-2 text-xs font-semibold capitalize transition-colors ${
-                activeTab === tab
-                  ? 'bg-slate-800 text-slate-50'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              {tab === 'logs' ? 'Logs' : tab === 'billing' ? 'Plans' : tab}
-            </button>
-          ))}
+          {(['invoices', 'clients', 'logs', 'billing'] as WorkspaceTab[]).map(
+            (tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setActiveTab(tab)}
+                className={`rounded-lg py-2 text-xs font-semibold capitalize transition-colors ${
+                  activeTab === tab
+                    ? 'bg-slate-800 text-slate-50'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {tab === 'logs' ? 'Logs' : tab === 'billing' ? 'Plans' : tab}
+              </button>
+            )
+          )}
         </div>
 
         {loadError && (
           <div className="glass-panel flex items-start gap-3 rounded-2xl border-amber-500/30 p-5 text-sm text-amber-200">
             <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
             <div>
-              <p className="font-semibold text-amber-100">Workspace connection notice</p>
-              <p className="mt-1 text-xs leading-relaxed text-amber-200/80">{loadError}</p>
+              <p className="font-semibold text-amber-100">
+                Workspace connection notice
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-amber-200/80">
+                {loadError}
+              </p>
             </div>
           </div>
         )}
@@ -805,7 +1006,8 @@ function DashboardContent() {
                 {loading ? '—' : formatCurrency(kpis.totalOutstanding, baseCurrency)}
               </div>
               <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
-                {kpis.outstandingCount} unpaid invoice{kpis.outstandingCount === 1 ? '' : 's'}
+                {kpis.outstandingCount} unpaid invoice
+                {kpis.outstandingCount === 1 ? '' : 's'}
               </p>
             </div>
 
@@ -828,7 +1030,9 @@ function DashboardContent() {
                 <CheckCircle2 className="h-4 w-4 text-emerald-400" />
               </div>
               <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-emerald-400">
-                {loading ? '—' : formatCurrency(kpis.collectedThisMonth, baseCurrency)}
+                {loading
+                  ? '—'
+                  : formatCurrency(kpis.collectedThisMonth, baseCurrency)}
               </div>
               <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
                 {kpis.collectedCount} settled this month
@@ -941,10 +1145,14 @@ function DashboardContent() {
                   <thead className="border-b border-slate-800/80 bg-slate-950/50 text-slate-400">
                     <tr>
                       <th className="px-5 py-3 font-medium">Invoice</th>
-                      <th className="px-5 py-3 font-medium">Client &amp; Reliability</th>
+                      <th className="px-5 py-3 font-medium">
+                        Client &amp; Reliability
+                      </th>
                       <th className="px-5 py-3 font-medium">Due Date</th>
                       <th className="px-5 py-3 text-right font-medium">Amount</th>
-                      <th className="px-5 py-3 font-medium">Status &amp; Flags</th>
+                      <th className="px-5 py-3 font-medium">
+                        Status &amp; Flags
+                      </th>
                       <th className="px-5 py-3 text-right font-medium">Actions</th>
                     </tr>
                   </thead>
@@ -974,7 +1182,10 @@ function DashboardContent() {
                         clientName: inv.client?.name || 'there',
                         organizationName: organization?.name || 'Our team',
                         invoiceNumber: inv.invoice_number,
-                        amountFormatted: formatCurrency(Number(inv.amount), inv.currency),
+                        amountFormatted: formatCurrency(
+                          Number(inv.amount),
+                          inv.currency
+                        ),
                         dueDate: inv.due_date,
                         payUrl: fullPayUrl,
                       });
@@ -998,7 +1209,9 @@ function DashboardContent() {
                               {inv.client?.name ?? 'Unknown Client'}
                             </div>
                             <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-                              {inv.client?.company && <span>{inv.client.company}</span>}
+                              {inv.client?.company && (
+                                <span>{inv.client.company}</span>
+                              )}
                               <span
                                 className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium ${
                                   reliability === 'On-Time'
@@ -1014,7 +1227,9 @@ function DashboardContent() {
                           </td>
 
                           <td className="px-5 py-3.5 align-top tabular-nums">
-                            <div className="text-slate-200">{formatDate(inv.due_date)}</div>
+                            <div className="text-slate-200">
+                              {formatDate(inv.due_date)}
+                            </div>
                             {effectiveStatus === 'overdue' && daysOver > 0 && (
                               <div className="mt-0.5 text-[11px] font-medium text-rose-400">
                                 {daysOver}d overdue
@@ -1053,12 +1268,13 @@ function DashboardContent() {
                                 {effectiveStatus}
                               </span>
 
-                              {inv.promised_pay_date && effectiveStatus !== 'paid' && (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300">
-                                  <CalendarClock className="h-3 w-3" />
-                                  Promised {formatDate(inv.promised_pay_date)}
-                                </span>
-                              )}
+                              {inv.promised_pay_date &&
+                                effectiveStatus !== 'paid' && (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                                    <CalendarClock className="h-3 w-3" />
+                                    Promised {formatDate(inv.promised_pay_date)}
+                                  </span>
+                                )}
 
                               {hasDispute && (
                                 <span
@@ -1158,7 +1374,9 @@ function DashboardContent() {
             <div className="flex flex-col justify-between gap-3 border-b border-slate-800/80 px-5 py-4 sm:flex-row sm:items-center">
               <div className="flex items-center gap-2">
                 <Users className="h-4 w-4 text-emerald-400" />
-                <h2 className="text-sm font-semibold text-slate-100">Client Directory</h2>
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Client Directory
+                </h2>
               </div>
 
               <button
@@ -1211,7 +1429,9 @@ function DashboardContent() {
                   disabled={savingClient}
                   className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:opacity-50"
                 >
-                  {savingClient && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {savingClient && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
                   <span>{savingClient ? 'Saving...' : 'Save Client'}</span>
                 </button>
               </form>
@@ -1219,7 +1439,8 @@ function DashboardContent() {
 
             {clients.length === 0 ? (
               <div className="px-6 py-14 text-center text-xs text-slate-400">
-                No clients yet. Click &ldquo;Add Client&rdquo; or create an invoice to add one.
+                No clients yet. Click &ldquo;Add Client&rdquo; or create an
+                invoice to add one.
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -1229,13 +1450,16 @@ function DashboardContent() {
                       <th className="px-5 py-3 font-medium">Client</th>
                       <th className="px-5 py-3 font-medium">Contact</th>
                       <th className="px-5 py-3 font-medium">Reliability</th>
-                      <th className="px-5 py-3 text-right font-medium">Open Balance</th>
+                      <th className="px-5 py-3 text-right font-medium">
+                        Open Balance
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
                     {clients.map((client) => {
                       const reliability =
-                        clientReliabilityMap.get(client.id) ?? client.reliability_label;
+                        clientReliabilityMap.get(client.id) ??
+                        client.reliability_label;
                       const clientInvoices = invoices.filter(
                         (i) => i.client_id === client.id
                       );
@@ -1249,7 +1473,9 @@ function DashboardContent() {
                       return (
                         <tr key={client.id} className="hover:bg-slate-900/50">
                           <td className="px-5 py-3.5">
-                            <div className="font-semibold text-slate-100">{client.name}</div>
+                            <div className="font-semibold text-slate-100">
+                              {client.name}
+                            </div>
                             {client.company && (
                               <div className="text-[11px] text-slate-400">
                                 {client.company}
@@ -1304,7 +1530,8 @@ function DashboardContent() {
                     Automated &amp; Manual Chaser Audit Log
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    Showing {visibleReminderLogs.length} of {reminderLogs.length} entries
+                    Showing {visibleReminderLogs.length} of {reminderLogs.length}{' '}
+                    entries
                     {clearedAt && !showClearedLogs
                       ? ` · Cleared since ${formatDate(clearedAt)}`
                       : ''}
@@ -1408,8 +1635,8 @@ function DashboardContent() {
 
         {/* TAB 4: BILLING & PLANS */}
         {activeTab === 'billing' && (
-          <section className="glass-panel overflow-hidden rounded-2xl p-6">
-            <div className="mb-4 flex flex-col justify-between gap-2 border-b border-slate-800/80 pb-4 sm:flex-row sm:items-center">
+          <section className="glass-panel overflow-hidden rounded-2xl p-6 space-y-6">
+            <div className="flex flex-col justify-between gap-3 border-b border-slate-800/80 pb-4 sm:flex-row sm:items-center">
               <div className="flex items-center gap-2">
                 <CreditCard className="h-4 w-4 text-emerald-400" />
                 <div>
@@ -1418,12 +1645,67 @@ function DashboardContent() {
                   </h2>
                   <p className="text-xs text-slate-400">
                     {organization?.plan_tier
-                      ? `Active tier: ${organization.plan_tier.toUpperCase()} (${organization.subscription_status || 'active'})`
+                      ? `Active tier: ${organization.plan_tier.toUpperCase()}${
+                          organization.billing_interval
+                            ? ` (${organization.billing_interval})`
+                            : ''
+                        } · Status: ${organization.subscription_status || 'active'}`
                       : 'Choose a monthly or annual plan below to activate automated chasing limits.'}
                   </p>
                 </div>
               </div>
+
+              <button
+                type="button"
+                onClick={handleRefreshSubscriptionStatus}
+                disabled={refreshingStatus}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-1.5 text-xs font-semibold text-slate-200 transition-colors hover:border-slate-700 hover:bg-slate-800 disabled:opacity-50 self-start sm:self-center"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 text-emerald-400 ${
+                    refreshingStatus ? 'animate-spin' : ''
+                  }`}
+                />
+                <span>{refreshingStatus ? 'Syncing...' : 'Sync Status'}</span>
+              </button>
             </div>
+
+            {organization && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="rounded-xl border border-slate-800/90 bg-slate-950/60 p-3.5">
+                  <div className="text-[11px] font-medium text-slate-400">
+                    Current Plan &amp; Cycle
+                  </div>
+                  <div className="mt-1 text-sm font-semibold capitalize text-slate-100">
+                    {organization.plan_tier
+                      ? `${organization.plan_tier} (${organization.billing_interval || 'monthly'})`
+                      : 'None Selected'}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-800/90 bg-slate-950/60 p-3.5">
+                  <div className="text-[11px] font-medium text-slate-400">
+                    Active Invoice Quota
+                  </div>
+                  <div className="mt-1 font-mono text-sm font-semibold text-slate-100 tabular-nums">
+                    {activePlan?.limits.maxActiveInvoices != null
+                      ? `${kpis.activeInvoiceCount} / ${activePlan.limits.maxActiveInvoices}`
+                      : `${kpis.activeInvoiceCount} / Unlimited`}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-800/90 bg-slate-950/60 p-3.5">
+                  <div className="text-[11px] font-medium text-slate-400">
+                    Paystack Reference
+                  </div>
+                  <div className="mt-1 truncate font-mono text-xs text-slate-300">
+                    {organization.paystack_subscription_code ||
+                      organization.paystack_customer_code ||
+                      'Pending first checkout'}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {organization && userEmail ? (
               <div className="rounded-2xl bg-slate-50">

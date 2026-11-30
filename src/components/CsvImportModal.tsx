@@ -1,9 +1,20 @@
 'use client';
 
 import { useState } from 'react';
-import { CheckCircle2, Download, FileSpreadsheet, Loader2, Upload, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  Download,
+  FileSpreadsheet,
+  Loader2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { supabase } from '@/lib/supabaseClient';
-import { formatCurrency, getTodayIsoDate, parseInvoicesCsv, type ParsedCsvRow } from '@/lib/formatters';
+import {
+  formatCurrency,
+  parseInvoicesCsv,
+  type ParsedCsvRow,
+} from '@/lib/formatters';
 import type { Client } from '@/lib/types';
 
 interface CsvImportModalProps {
@@ -22,7 +33,6 @@ Amara Okafor,Lagos Express Partners,finance@lagosexpress.ng,+2348031129044,INV-2
 export default function CsvImportModal({
   open,
   organizationId,
-  existingClients,
   onClose,
   onImported,
 }: CsvImportModalProps) {
@@ -73,78 +83,38 @@ export default function CsvImportModal({
     setError(null);
 
     try {
-      // Map existing clients by lowercase email
-      const emailToClientId = new Map<string, string>();
-      for (const c of existingClients) {
-        emailToClientId.set(c.email.trim().toLowerCase(), c.id);
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      if (!token) {
+        setError('Your session expired. Please sign in again.');
+        setImporting(false);
+        return;
       }
 
-      // Create any missing clients in a single batch
-      const missingClientsMap = new Map<
-        string,
-        {
-          organization_id: string;
-          name: string;
-          company: string | null;
-          email: string;
-          phone: string | null;
-          reliability_label: 'On-Time';
-        }
-      >();
-
-      for (const row of validRows) {
-        const key = row.client_email.trim().toLowerCase();
-        if (!emailToClientId.has(key) && !missingClientsMap.has(key)) {
-          missingClientsMap.set(key, {
-            organization_id: organizationId,
-            name: row.client_name,
-            company: row.client_company || null,
-            email: row.client_email,
-            phone: row.client_phone || null,
-            reliability_label: 'On-Time',
-          });
-        }
-      }
-
-      if (missingClientsMap.size > 0) {
-        const { data: insertedClients, error: cErr } = await supabase
-          .from('clients')
-          .insert(Array.from(missingClientsMap.values()))
-          .select('id, email');
-
-        if (cErr) throw cErr;
-
-        for (const ic of insertedClients ?? []) {
-          emailToClientId.set(String(ic.email).trim().toLowerCase(), String(ic.id));
-        }
-      }
-
-      const todayIso = getTodayIsoDate();
-      const invoicesPayload = validRows.map((row) => {
-        const clientId = emailToClientId.get(row.client_email.trim().toLowerCase())!;
-        const effectiveStatus =
-          row.status !== 'draft' && row.due_date < todayIso ? 'overdue' : row.status;
-
-        return {
-          organization_id: organizationId,
-          client_id: clientId,
-          invoice_number: row.invoice_number,
-          description: row.description,
-          line_items: [
-            { description: row.description, quantity: 1, unit_price: row.amount },
-          ],
-          amount: row.amount,
-          currency: row.currency || 'ZAR',
-          status: effectiveStatus,
-          issue_date: todayIso,
-          due_date: row.due_date,
-        };
+      const res = await fetch('/api/invoices/import', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          organizationId,
+          rows: validRows,
+        }),
       });
 
-      const { error: invErr } = await supabase.from('invoices').insert(invoicesPayload);
-      if (invErr) throw invErr;
+      const payload = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        importedCount?: number;
+      };
 
-      setResultCount(invoicesPayload.length);
+      if (!res.ok) {
+        setError(payload.error || 'Bulk CSV import failed.');
+        return;
+      }
+
+      setResultCount(payload.importedCount ?? validRows.length);
       await onImported();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Bulk CSV import failed.';
@@ -171,7 +141,10 @@ export default function CsvImportModal({
               <FileSpreadsheet className="h-4 w-4 text-emerald-400" />
             </div>
             <div>
-              <h2 id="csv-import-title" className="text-base font-semibold text-slate-50">
+              <h2
+                id="csv-import-title"
+                className="text-base font-semibold text-slate-50"
+              >
                 CSV Bulk Import
               </h2>
               <p className="text-xs text-slate-400">
@@ -223,7 +196,12 @@ export default function CsvImportModal({
 
           <div>
             <label className="mb-1.5 block text-xs font-medium text-slate-400">
-              CSV Data (<code className="font-mono">client_name, client_company, client_email, client_phone, invoice_number, description, amount, currency, due_date, status</code>)
+              CSV Data (
+              <code className="font-mono">
+                client_name, client_company, client_email, client_phone,
+                invoice_number, description, amount, currency, due_date, status
+              </code>
+              )
             </label>
             <textarea
               rows={5}
@@ -244,8 +222,8 @@ export default function CsvImportModal({
             <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
               <CheckCircle2 className="h-4 w-4 text-emerald-400" />
               <span>
-                Successfully imported <strong>{resultCount}</strong> invoices and synced
-                client records.
+                Successfully imported <strong>{resultCount}</strong> invoices and
+                synced client records.
               </span>
             </div>
           )}
@@ -254,7 +232,8 @@ export default function CsvImportModal({
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs text-slate-400">
                 <span>
-                  Preview ({validCount} valid{invalidCount > 0 ? `, ${invalidCount} invalid` : ''})
+                  Preview ({validCount} valid
+                  {invalidCount > 0 ? `, ${invalidCount} invalid` : ''})
                 </span>
               </div>
               <div className="max-h-56 overflow-auto rounded-xl border border-slate-800/80">
@@ -275,8 +254,12 @@ export default function CsvImportModal({
                           {row.invoice_number}
                         </td>
                         <td className="px-3 py-2">
-                          <div className="font-medium text-slate-200">{row.client_name}</div>
-                          <div className="text-[11px] text-slate-500">{row.client_email}</div>
+                          <div className="font-medium text-slate-200">
+                            {row.client_name}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {row.client_email}
+                          </div>
                         </td>
                         <td className="px-3 py-2 font-mono tabular-nums text-slate-300">
                           {row.due_date}

@@ -3,6 +3,8 @@ import { Resend } from 'resend';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { getDaysOverdue, getTodayIsoDate } from '@/lib/formatters';
 import { buildEscalationEmail, determineEscalationTier } from '@/lib/emailTemplates';
+import { evaluateReminderAccess } from '@/lib/plan-enforcement';
+import type { PlanTier } from '@/lib/paystack-plans';
 import type { ReminderTier } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
@@ -17,6 +19,8 @@ interface JoinedOrganization {
   id: string;
   name: string;
   owner_id: string;
+  plan_tier?: PlanTier | null;
+  subscription_status?: string | null;
 }
 
 interface RawInvoiceRow {
@@ -102,7 +106,7 @@ export async function GET(request: NextRequest) {
         dispute_note,
         last_reminded_at,
         client:clients(id, name, email),
-        organization:organizations(id, name, owner_id)
+        organization:organizations(id, name, owner_id, plan_tier, subscription_status)
       `
       )
       .in('status', ['sent', 'overdue']);
@@ -127,10 +131,25 @@ export async function GET(request: NextRequest) {
       skipped_promised: 0,
       skipped_recent: 0,
       skipped_not_due: 0,
+      skipped_plan_restricted: 0,
       errors: [] as Array<{ invoice_id: string; message: string }>,
     };
 
     for (const inv of invoices) {
+      const reminderAccess = evaluateReminderAccess({
+        org: {
+          id: inv.organization?.id || inv.organization_id,
+          plan_tier: inv.organization?.plan_tier,
+          subscription_status: inv.organization?.subscription_status,
+        },
+        mode: 'automated',
+      });
+
+      if (!reminderAccess.allowed) {
+        summary.skipped_plan_restricted += 1;
+        continue;
+      }
+
       // Skip invoices with an active dispute note before changing status or sending reminders
       if (inv.dispute_note && inv.dispute_note.trim().length > 0) {
         summary.skipped_disputed += 1;
