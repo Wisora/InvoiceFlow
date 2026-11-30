@@ -3,12 +3,24 @@ import { NextRequest, NextResponse } from 'next/server';
 import { Resend } from 'resend';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { formatCurrency } from '@/lib/formatters';
+import { getPlanByCode, type BillingInterval, type PlanTier } from '@/lib/paystack-plans';
 
 export const dynamic = 'force-dynamic';
 
 interface PaystackCustomField {
   variable_name?: string;
   value?: string;
+}
+
+interface PaystackPlanObject {
+  plan_code?: string;
+  name?: string;
+  interval?: string;
+}
+
+interface PaystackCustomerObject {
+  email?: string;
+  customer_code?: string;
 }
 
 interface PaystackWebhookPayload {
@@ -18,9 +30,16 @@ interface PaystackWebhookPayload {
     paid_at?: string;
     amount?: number;
     currency?: string;
+    subscription_code?: string;
+    plan?: PaystackPlanObject;
+    plan_object?: PaystackPlanObject;
+    customer?: PaystackCustomerObject;
     metadata?: {
       invoice_id?: string;
       invoice_number?: string;
+      organization_id?: string;
+      tier?: PlanTier;
+      interval?: BillingInterval;
       custom_fields?: PaystackCustomField[];
     };
   };
@@ -39,6 +58,98 @@ function extractInvoiceId(payload: PaystackWebhookPayload): string | undefined {
   }
 
   return undefined;
+}
+
+function extractPlanCode(payload: PaystackWebhookPayload): string | undefined {
+  return (
+    payload.data?.plan?.plan_code?.trim() ||
+    payload.data?.plan_object?.plan_code?.trim() ||
+    undefined
+  );
+}
+
+async function syncOrganizationSubscription(params: {
+  supabaseAdmin: ReturnType<typeof getSupabaseAdmin>;
+  organizationId?: string;
+  customerEmail?: string;
+  customerCode?: string;
+  subscriptionCode?: string;
+  planCode?: string;
+  metadataTier?: PlanTier;
+  metadataInterval?: BillingInterval;
+  status: 'active' | 'past_due' | 'cancelled';
+}) {
+  const {
+    supabaseAdmin,
+    organizationId,
+    customerEmail,
+    customerCode,
+    subscriptionCode,
+    planCode,
+    metadataTier,
+    metadataInterval,
+    status,
+  } = params;
+
+  const matchedPlan = getPlanByCode(planCode);
+  const resolvedTier: PlanTier | undefined = matchedPlan?.tier ?? metadataTier;
+  const resolvedInterval: BillingInterval | undefined =
+    matchedPlan?.interval ?? metadataInterval;
+
+  const updateFields: Record<string, unknown> = {
+    subscription_status: status,
+  };
+
+  if (resolvedTier && status === 'active') {
+    updateFields.plan_tier = resolvedTier;
+  }
+  if (resolvedInterval) {
+    updateFields.billing_interval = resolvedInterval;
+  }
+  if (customerCode) {
+    updateFields.paystack_customer_code = customerCode;
+  }
+  if (subscriptionCode) {
+    updateFields.paystack_subscription_code = subscriptionCode;
+  }
+
+  if (organizationId) {
+    const { data, error } = await supabaseAdmin
+      .from('organizations')
+      .update(updateFields)
+      .eq('id', organizationId)
+      .select('id, plan_tier, subscription_status')
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    return data;
+  }
+
+  if (customerCode) {
+    const { data, error } = await supabaseAdmin
+      .from('organizations')
+      .update(updateFields)
+      .eq('paystack_customer_code', customerCode)
+      .select('id, plan_tier, subscription_status')
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    if (data) return data;
+  }
+
+  if (customerEmail) {
+    const { data, error } = await supabaseAdmin
+      .from('organizations')
+      .update(updateFields)
+      .eq('contact_email', customerEmail)
+      .select('id, plan_tier, subscription_status')
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    return data;
+  }
+
+  return null;
 }
 
 export async function POST(request: NextRequest) {
@@ -73,25 +184,108 @@ export async function POST(request: NextRequest) {
     }
 
     const payload = JSON.parse(rawBody) as PaystackWebhookPayload;
+    const event = payload.event ?? 'unknown';
+    const supabaseAdmin = getSupabaseAdmin();
 
-    if (payload.event !== 'charge.success') {
-      return NextResponse.json({ received: true, ignored: payload.event ?? 'unknown' });
+    // 1. Subscription lifecycle events
+    if (event === 'subscription.create') {
+      const updatedOrg = await syncOrganizationSubscription({
+        supabaseAdmin,
+        organizationId: payload.data?.metadata?.organization_id,
+        customerEmail: payload.data?.customer?.email,
+        customerCode: payload.data?.customer?.customer_code,
+        subscriptionCode: payload.data?.subscription_code,
+        planCode: extractPlanCode(payload),
+        metadataTier: payload.data?.metadata?.tier,
+        metadataInterval: payload.data?.metadata?.interval,
+        status: 'active',
+      });
+
+      return NextResponse.json({
+        received: true,
+        event,
+        organization: updatedOrg,
+      });
     }
 
+    if (event === 'invoice.payment_failed') {
+      const updatedOrg = await syncOrganizationSubscription({
+        supabaseAdmin,
+        organizationId: payload.data?.metadata?.organization_id,
+        customerEmail: payload.data?.customer?.email,
+        customerCode: payload.data?.customer?.customer_code,
+        subscriptionCode: payload.data?.subscription_code,
+        planCode: extractPlanCode(payload),
+        status: 'past_due',
+      });
+
+      return NextResponse.json({
+        received: true,
+        event,
+        organization: updatedOrg,
+      });
+    }
+
+    if (event === 'subscription.disable') {
+      const updatedOrg = await syncOrganizationSubscription({
+        supabaseAdmin,
+        organizationId: payload.data?.metadata?.organization_id,
+        customerEmail: payload.data?.customer?.email,
+        customerCode: payload.data?.customer?.customer_code,
+        subscriptionCode: payload.data?.subscription_code,
+        planCode: extractPlanCode(payload),
+        status: 'cancelled',
+      });
+
+      return NextResponse.json({
+        received: true,
+        event,
+        organization: updatedOrg,
+      });
+    }
+
+    if (event !== 'charge.success') {
+      return NextResponse.json({ received: true, ignored: event });
+    }
+
+    // 2. If charge.success includes a plan or subscription metadata, sync organization tier
+    const planCode = extractPlanCode(payload);
+    const orgIdFromMeta = payload.data?.metadata?.organization_id;
+    let updatedSubscriptionOrg = null;
+
+    if (planCode || orgIdFromMeta || payload.data?.metadata?.tier) {
+      updatedSubscriptionOrg = await syncOrganizationSubscription({
+        supabaseAdmin,
+        organizationId: orgIdFromMeta,
+        customerEmail: payload.data?.customer?.email,
+        customerCode: payload.data?.customer?.customer_code,
+        subscriptionCode: payload.data?.subscription_code,
+        planCode,
+        metadataTier: payload.data?.metadata?.tier,
+        metadataInterval: payload.data?.metadata?.interval,
+        status: 'active',
+      });
+    }
+
+    // 3. Handle one-off client invoice payment when invoice_id or matching paystack_reference exists
     const reference = payload.data?.reference;
     const invoiceId = extractInvoiceId(payload);
     const paidAt = payload.data?.paid_at || new Date().toISOString();
 
     if (!invoiceId && !reference) {
+      if (updatedSubscriptionOrg) {
+        return NextResponse.json({
+          received: true,
+          event,
+          organization: updatedSubscriptionOrg,
+        });
+      }
       return NextResponse.json(
         { error: 'Missing invoice_id metadata and payment reference.' },
         { status: 400 }
       );
     }
 
-    const supabaseAdmin = getSupabaseAdmin();
-
-    // Fetch existing invoice first so we can verify amount and send a receipt
     const { data: existingInvoice, error: lookupError } = invoiceId
       ? await supabaseAdmin
           .from('invoices')
@@ -129,10 +323,13 @@ export async function POST(request: NextRequest) {
     }
 
     if (!existingInvoice) {
-      return NextResponse.json({ received: true, matched: false });
+      return NextResponse.json({
+        received: true,
+        matched: false,
+        organization: updatedSubscriptionOrg,
+      });
     }
 
-    // Verify paid amount (in minor units) matches invoice amount when provided
     if (typeof payload.data?.amount === 'number') {
       const expectedMinorUnits = Math.round(Number(existingInvoice.amount) * 100);
       if (payload.data.amount < expectedMinorUnits) {
@@ -160,7 +357,6 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: updateError.message }, { status: 500 });
     }
 
-    // Send a receipt email via Resend if configured and client has an email
     const clientRecord = Array.isArray(existingInvoice.client)
       ? existingInvoice.client[0]
       : existingInvoice.client;
@@ -176,7 +372,8 @@ export async function POST(request: NextRequest) {
     ) {
       try {
         const resend = new Resend(process.env.RESEND_API_KEY);
-        const fromEmail = process.env.RESEND_FROM_EMAIL || 'InvoiceFlow <onboarding@resend.dev>';
+        const fromEmail =
+          process.env.RESEND_FROM_EMAIL || 'InvoiceFlow <onboarding@resend.dev>';
         const orgName = orgRecord?.name || 'InvoiceFlow Vendor';
         const formattedTotal = formatCurrency(
           Number(existingInvoice.amount),
@@ -199,6 +396,7 @@ export async function POST(request: NextRequest) {
       received: true,
       event: 'charge.success',
       invoice: updatedInvoice,
+      organization: updatedSubscriptionOrg,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Webhook processing failed.';

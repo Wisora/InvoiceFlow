@@ -1,7 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import {
   AlertCircle,
@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  CreditCard,
   ExternalLink,
   FileSpreadsheet,
   Flag,
@@ -25,6 +26,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  Sparkles,
   TrendingUp,
   UserPlus,
   Users,
@@ -45,6 +47,10 @@ import {
   getReminderLogClearedAt,
   setReminderLogClearedAt,
 } from '@/lib/reminderLogClearStorage';
+import {
+  PAYSTACK_PLANS,
+  type PlanTier,
+} from '@/lib/paystack-plans';
 import type {
   Client,
   Invoice,
@@ -55,8 +61,9 @@ import type {
 } from '@/lib/types';
 import CreateInvoiceModal from '@/components/CreateInvoiceModal';
 import CsvImportModal from '@/components/CsvImportModal';
+import { PricingSection } from '@/components/PricingSection';
 
-type WorkspaceTab = 'invoices' | 'clients' | 'logs';
+type WorkspaceTab = 'invoices' | 'clients' | 'logs' | 'billing';
 type InvoiceFilter = 'all' | 'overdue' | 'sent' | 'draft' | 'paid' | 'disputed';
 
 interface ToastState {
@@ -65,11 +72,18 @@ interface ToastState {
   message: string;
 }
 
-export default function DashboardPage() {
+type OrganizationWithBilling = Organization & {
+  plan_tier?: PlanTier | null;
+  subscription_status?: string | null;
+};
+
+function DashboardContent() {
   const router = useRouter();
+  const searchParams = useSearchParams();
 
   const [loading, setLoading] = useState(true);
-  const [organization, setOrganization] = useState<Organization | null>(null);
+  const [userEmail, setUserEmail] = useState<string>('');
+  const [organization, setOrganization] = useState<OrganizationWithBilling | null>(null);
   const [clients, setClients] = useState<Client[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [reminderLogs, setReminderLogs] = useState<ReminderLog[]>([]);
@@ -129,6 +143,8 @@ export default function DashboardPage() {
         return;
       }
 
+      setUserEmail(user.email ?? '');
+
       // 1. Resolve or provision Organization
       let { data: org, error: orgErr } = await supabase
         .from('organizations')
@@ -158,7 +174,7 @@ export default function DashboardPage() {
         org = createdOrg;
       }
 
-      const typedOrg = org as Organization;
+      const typedOrg = org as OrganizationWithBilling;
       setOrganization(typedOrg);
       setClearedAt(getReminderLogClearedAt(typedOrg.id));
 
@@ -200,6 +216,32 @@ export default function DashboardPage() {
   useEffect(() => {
     loadWorkspaceData();
   }, [loadWorkspaceData]);
+
+  // Handle Paystack callback query params (?tab=billing or ?status=verifying)
+  useEffect(() => {
+    const tabParam = searchParams.get('tab');
+    const statusParam = searchParams.get('status');
+
+    if (tabParam === 'billing') {
+      setActiveTab('billing');
+    }
+
+    if (statusParam === 'verifying') {
+      setActiveTab('billing');
+      pushToast(
+        'success',
+        'Payment received by Paystack! Your subscription tier updates automatically as soon as the webhook confirms.'
+      );
+      loadWorkspaceData();
+    }
+  }, [searchParams, pushToast, loadWorkspaceData]);
+
+  // Resolve current plan definition & feature limits
+  const activePlan = useMemo(() => {
+    const tier = organization?.plan_tier;
+    if (!tier) return null;
+    return PAYSTACK_PLANS.find((p) => p.tier === tier) ?? null;
+  }, [organization?.plan_tier]);
 
   // Dynamically compute each client's reliability label from historical invoice payment dates
   const clientReliabilityMap = useMemo(() => {
@@ -262,7 +304,6 @@ export default function DashboardPage() {
             forecast14Day += amt;
             forecastCount += 1;
           } else if (!inv.promised_pay_date && inv.due_date < todayIso) {
-            // Unpromised overdue invoices expected to be actively chased in the 14-day window (weighted 50% conservative recovery)
             forecast14Day += amt * 0.5;
             forecastCount += 1;
           }
@@ -330,6 +371,34 @@ export default function DashboardPage() {
     if (Number.isNaN(cutoffMs)) return reminderLogs;
     return reminderLogs.filter((log) => new Date(log.sent_at).getTime() > cutoffMs);
   }, [reminderLogs, clearedAt, showClearedLogs]);
+
+  function handleOpenCreateInvoice() {
+    if (
+      activePlan?.limits.maxActiveInvoices !== null &&
+      activePlan?.limits.maxActiveInvoices !== undefined &&
+      kpis.outstandingCount >= activePlan.limits.maxActiveInvoices
+    ) {
+      pushToast(
+        'error',
+        `Your ${activePlan.name} plan allows up to ${activePlan.limits.maxActiveInvoices} active invoices. Upgrade to Growth or Scale for higher limits.`
+      );
+      setActiveTab('billing');
+      return;
+    }
+    setShowCreateModal(true);
+  }
+
+  function handleOpenCsvImport() {
+    if (activePlan && !activePlan.limits.csvImport) {
+      pushToast(
+        'error',
+        'Bulk CSV imports are included on Growth and Scale plans. Upgrade below to unlock CSV imports.'
+      );
+      setActiveTab('billing');
+      return;
+    }
+    setShowCsvModal(true);
+  }
 
   function handleClearReminderLog() {
     if (!organization) return;
@@ -566,12 +635,32 @@ export default function DashboardPage() {
             >
               Reminder Log
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('billing')}
+              className={`inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'billing'
+                  ? 'text-slate-50 underline decoration-emerald-400 decoration-2 underline-offset-8'
+                  : 'text-slate-400 hover:text-slate-100'
+              }`}
+            >
+              <span>Billing &amp; Plans</span>
+              {organization?.plan_tier ? (
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-300">
+                  {organization.plan_tier}
+                </span>
+              ) : (
+                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                  Upgrade
+                </span>
+              )}
+            </button>
           </nav>
 
           <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
-              onClick={() => setShowCreateModal(true)}
+              onClick={handleOpenCreateInvoice}
               disabled={!organization}
               className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:opacity-50 whitespace-nowrap shrink-0"
             >
@@ -623,10 +712,22 @@ export default function DashboardPage() {
         {/* Workspace Sub-header & Utility Toolbar */}
         <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
           <div>
-            <h1 className="text-2xl font-bold tracking-tight text-slate-50">
-              {organization?.name || 'Accounts Receivable'}
-            </h1>
-            <div className="mt-1 flex items-center gap-2 text-xs text-slate-400">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-2xl font-bold tracking-tight text-slate-50">
+                {organization?.name || 'Accounts Receivable'}
+              </h1>
+              <button
+                type="button"
+                onClick={() => setActiveTab('billing')}
+                className="inline-flex items-center gap-1 rounded-full border border-slate-800 bg-slate-900/80 px-2.5 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-emerald-500/50 hover:text-emerald-300"
+              >
+                <Sparkles className="h-3 w-3 text-emerald-400" />
+                <span className="capitalize">
+                  {organization?.plan_tier ? `${organization.plan_tier} Plan` : 'Select Plan'}
+                </span>
+              </button>
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-400">
               <span>{clients.length} active clients</span>
               <span aria-hidden="true">·</span>
               <span>Default currency {baseCurrency}</span>
@@ -638,7 +739,7 @@ export default function DashboardPage() {
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={() => setShowCsvModal(true)}
+              onClick={handleOpenCsvImport}
               disabled={!organization}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900/70 px-3.5 py-2 text-xs font-semibold text-slate-200 transition-colors hover:border-slate-700 hover:bg-slate-800/80 disabled:opacity-50 whitespace-nowrap"
             >
@@ -662,8 +763,8 @@ export default function DashboardPage() {
         </div>
 
         {/* Mobile Tab Switcher */}
-        <div className="grid grid-cols-3 gap-1 rounded-xl border border-slate-800/80 bg-slate-900/60 p-1 md:hidden">
-          {(['invoices', 'clients', 'logs'] as WorkspaceTab[]).map((tab) => (
+        <div className="grid grid-cols-4 gap-1 rounded-xl border border-slate-800/80 bg-slate-900/60 p-1 md:hidden">
+          {(['invoices', 'clients', 'logs', 'billing'] as WorkspaceTab[]).map((tab) => (
             <button
               key={tab}
               type="button"
@@ -674,7 +775,7 @@ export default function DashboardPage() {
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              {tab === 'logs' ? 'Reminder Log' : tab}
+              {tab === 'logs' ? 'Logs' : tab === 'billing' ? 'Plans' : tab}
             </button>
           ))}
         </div>
@@ -690,62 +791,64 @@ export default function DashboardPage() {
         )}
 
         {/* 4 KPI Summary Cards */}
-        <section
-          aria-label="Receivables Summary"
-          className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
-        >
-          <div className="glass-panel rounded-2xl p-5">
-            <div className="flex items-center justify-between text-xs font-medium text-slate-400">
-              <span>Total Outstanding</span>
-              <Wallet className="h-4 w-4 text-slate-500" />
+        {activeTab !== 'billing' && (
+          <section
+            aria-label="Receivables Summary"
+            className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
+          >
+            <div className="glass-panel rounded-2xl p-5">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-400">
+                <span>Total Outstanding</span>
+                <Wallet className="h-4 w-4 text-slate-500" />
+              </div>
+              <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-slate-50">
+                {loading ? '—' : formatCurrency(kpis.totalOutstanding, baseCurrency)}
+              </div>
+              <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
+                {kpis.outstandingCount} unpaid invoice{kpis.outstandingCount === 1 ? '' : 's'}
+              </p>
             </div>
-            <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-slate-50">
-              {loading ? '—' : formatCurrency(kpis.totalOutstanding, baseCurrency)}
-            </div>
-            <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
-              {kpis.outstandingCount} unpaid invoice{kpis.outstandingCount === 1 ? '' : 's'}
-            </p>
-          </div>
 
-          <div className="glass-panel rounded-2xl p-5">
-            <div className="flex items-center justify-between text-xs font-medium text-slate-400">
-              <span>Overdue Amount</span>
-              <ShieldAlert className="h-4 w-4 text-rose-400" />
+            <div className="glass-panel rounded-2xl p-5">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-400">
+                <span>Overdue Amount</span>
+                <ShieldAlert className="h-4 w-4 text-rose-400" />
+              </div>
+              <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-rose-400">
+                {loading ? '—' : formatCurrency(kpis.overdueAmount, baseCurrency)}
+              </div>
+              <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
+                {kpis.overdueCount} past due date
+              </p>
             </div>
-            <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-rose-400">
-              {loading ? '—' : formatCurrency(kpis.overdueAmount, baseCurrency)}
-            </div>
-            <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
-              {kpis.overdueCount} past due date
-            </p>
-          </div>
 
-          <div className="glass-panel rounded-2xl p-5">
-            <div className="flex items-center justify-between text-xs font-medium text-slate-400">
-              <span>Collected This Month</span>
-              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+            <div className="glass-panel rounded-2xl p-5">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-400">
+                <span>Collected This Month</span>
+                <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+              </div>
+              <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-emerald-400">
+                {loading ? '—' : formatCurrency(kpis.collectedThisMonth, baseCurrency)}
+              </div>
+              <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
+                {kpis.collectedCount} settled this month
+              </p>
             </div>
-            <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-emerald-400">
-              {loading ? '—' : formatCurrency(kpis.collectedThisMonth, baseCurrency)}
-            </div>
-            <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
-              {kpis.collectedCount} settled this month
-            </p>
-          </div>
 
-          <div className="glass-panel rounded-2xl p-5">
-            <div className="flex items-center justify-between text-xs font-medium text-slate-400">
-              <span>14-Day Cash Forecast</span>
-              <TrendingUp className="h-4 w-4 text-sky-400" />
+            <div className="glass-panel rounded-2xl p-5">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-400">
+                <span>14-Day Cash Forecast</span>
+                <TrendingUp className="h-4 w-4 text-sky-400" />
+              </div>
+              <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-sky-300">
+                {loading ? '—' : formatCurrency(kpis.forecast14Day, baseCurrency)}
+              </div>
+              <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
+                {kpis.forecastCount} due or promised in 14d
+              </p>
             </div>
-            <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-sky-300">
-              {loading ? '—' : formatCurrency(kpis.forecast14Day, baseCurrency)}
-            </div>
-            <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
-              {kpis.forecastCount} due or promised in 14d
-            </p>
-          </div>
-        </section>
+          </section>
+        )}
 
         {/* TAB 1: INVOICES */}
         {activeTab === 'invoices' && (
@@ -815,7 +918,7 @@ export default function DashboardPage() {
                   <div className="mt-5 flex items-center gap-3">
                     <button
                       type="button"
-                      onClick={() => setShowCreateModal(true)}
+                      onClick={handleOpenCreateInvoice}
                       className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
                     >
                       <Plus className="h-3.5 w-3.5" />
@@ -823,7 +926,7 @@ export default function DashboardPage() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setShowCsvModal(true)}
+                      onClick={handleOpenCsvImport}
                       className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800/60"
                     >
                       <FileSpreadsheet className="h-3.5 w-3.5" />
@@ -1302,6 +1405,41 @@ export default function DashboardPage() {
             )}
           </section>
         )}
+
+        {/* TAB 4: BILLING & PLANS */}
+        {activeTab === 'billing' && (
+          <section className="glass-panel overflow-hidden rounded-2xl p-6">
+            <div className="mb-4 flex flex-col justify-between gap-2 border-b border-slate-800/80 pb-4 sm:flex-row sm:items-center">
+              <div className="flex items-center gap-2">
+                <CreditCard className="h-4 w-4 text-emerald-400" />
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-100">
+                    Workspace Subscription &amp; Paystack Plans
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    {organization?.plan_tier
+                      ? `Active tier: ${organization.plan_tier.toUpperCase()} (${organization.subscription_status || 'active'})`
+                      : 'Choose a monthly or annual plan below to activate automated chasing limits.'}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {organization && userEmail ? (
+              <div className="rounded-2xl bg-slate-50">
+                <PricingSection
+                  userEmail={userEmail}
+                  organizationId={organization.id}
+                  currentTier={organization.plan_tier ?? null}
+                />
+              </div>
+            ) : (
+              <div className="py-12 text-center text-xs text-slate-400">
+                Loading workspace billing profile...
+              </div>
+            )}
+          </section>
+        )}
       </main>
 
       {organization && (
@@ -1331,5 +1469,19 @@ export default function DashboardPage() {
         </>
       )}
     </div>
+  );
+}
+
+export default function DashboardPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-screen items-center justify-center bg-slate-950 text-xs text-slate-400">
+          Loading workspace...
+        </div>
+      }
+    >
+      <DashboardContent />
+    </Suspense>
   );
 }
