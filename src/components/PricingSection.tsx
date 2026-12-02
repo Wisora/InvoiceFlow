@@ -11,6 +11,7 @@ interface PricingSectionProps {
   userEmail: string;
   organizationId: string;
   currentTier?: PlanTier | null;
+  currentInterval?: BillingInterval | null;
 }
 
 interface TierCardData {
@@ -98,6 +99,7 @@ export function PricingSection({
   userEmail,
   organizationId,
   currentTier = null,
+  currentInterval = null,
 }: PricingSectionProps) {
   const [interval, setInterval] = useState<BillingInterval>("monthly");
   const [currency, setCurrency] = useState<DisplayCurrency>("ZAR");
@@ -113,8 +115,8 @@ export function PricingSection({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          email: userEmail,
-          organizationId,
+          email: userEmail.trim().toLowerCase(),
+          organizationId: organizationId.trim(),
           tier,
           interval,
         }),
@@ -135,7 +137,6 @@ export function PricingSection({
 
   return (
     <section className="mx-auto max-w-6xl px-4 py-12 sm:px-6 lg:px-8">
-      {/* Header & Controls */}
       <div className="flex flex-col items-center text-center">
         <h2 className="text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">
           Recover overdue invoices faster
@@ -144,9 +145,7 @@ export function PricingSection({
           Choose the plan that fits your receivables volume. Upgrade, downgrade, or cancel anytime.
         </p>
 
-        {/* Controls Row: Billing Interval + Currency Switcher */}
         <div className="mt-8 flex flex-wrap items-center justify-center gap-4">
-          {/* Monthly / Annual Toggle */}
           <div className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-100 p-1">
             <button
               type="button"
@@ -175,7 +174,6 @@ export function PricingSection({
             </button>
           </div>
 
-          {/* ZAR / ~USD Switcher */}
           <div
             className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-100 p-1"
             role="group"
@@ -207,7 +205,6 @@ export function PricingSection({
           </div>
         </div>
 
-        {/* International Billing Transparency Note */}
         {currency === "USD" && (
           <p className="mt-3 text-xs text-slate-500">
             Approximate USD estimates shown for international convenience. All cards are securely
@@ -216,18 +213,18 @@ export function PricingSection({
         )}
       </div>
 
-      {/* Error Banner */}
       {error && (
         <div className="mx-auto mt-6 max-w-xl rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-center text-sm text-red-700">
           {error}
         </div>
       )}
 
-      {/* Pricing Cards Grid */}
       <div className="mt-10 grid grid-cols-1 gap-8 lg:grid-cols-3">
         {PRICING_TIERS.map((plan) => {
           const activePrice = plan.pricing[interval];
-          const isCurrent = currentTier === plan.tier;
+          const isCurrent =
+            currentTier === plan.tier &&
+            (currentInterval ? currentInterval === interval : true);
           const isLoading = loadingTier === plan.tier;
 
           const primaryDisplay =
