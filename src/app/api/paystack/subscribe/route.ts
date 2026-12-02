@@ -7,23 +7,28 @@ import {
 
 export const dynamic = "force-dynamic";
 
+interface SubscribeRequestBody {
+  email?: string;
+  organizationId?: string;
+  tier?: PlanTier;
+  interval?: BillingInterval;
+}
+
 export async function POST(req: Request) {
   try {
-    const secretKey = process.env.PAYSTACK_SECRET_KEY;
-    if (!secretKey) {
+    const secretKey = process.env.PAYSTACK_SECRET_KEY?.trim();
+    if (!secretKey || secretKey.includes("your_paystack_secret_key")) {
       return NextResponse.json(
         { error: "PAYSTACK_SECRET_KEY is not configured." },
         { status: 500 }
       );
     }
 
-    const body = await req.json();
-    const { email, organizationId, tier, interval } = body as {
-      email?: string;
-      organizationId?: string;
-      tier?: PlanTier;
-      interval?: BillingInterval;
-    };
+    const body = (await req.json()) as SubscribeRequestBody;
+    const email = body.email?.trim().toLowerCase();
+    const organizationId = body.organizationId?.trim();
+    const tier = body.tier;
+    const interval = body.interval;
 
     if (!email || !organizationId || !tier || !interval) {
       return NextResponse.json(
@@ -40,15 +45,17 @@ export async function POST(req: Request) {
       );
     }
 
-    if (!selected.planCode) {
+    const planCode = selected.planCode?.trim();
+    if (!planCode) {
       return NextResponse.json(
         { error: `Plan code not configured for ${tier} (${interval}).` },
         { status: 500 }
       );
     }
 
-    const appUrl =
-      process.env.NEXT_PUBLIC_APP_URL || "https://invoiceflow.wisorainnovations.com";
+    const appUrl = (
+      process.env.NEXT_PUBLIC_APP_URL || "https://invoiceflow.wisorainnovations.com"
+    ).replace(/\/+$/, "");
 
     const res = await fetch("https://api.paystack.co/transaction/initialize", {
       method: "POST",
@@ -58,8 +65,9 @@ export async function POST(req: Request) {
       },
       body: JSON.stringify({
         email,
-        amount: selected.priceZar * 100, // Paystack expects ZAR in cents
-        plan: selected.planCode,
+        amount: Math.round(selected.priceZar * 100), // Paystack expects ZAR in minor units (cents)
+        currency: "ZAR",
+        plan: planCode,
         callback_url: `${appUrl}/dashboard?tab=billing&status=verifying`,
         metadata: {
           organization_id: organizationId,
@@ -70,9 +78,17 @@ export async function POST(req: Request) {
     });
 
     const data = await res.json();
-    if (!res.ok || !data.status) {
+    if (!res.ok || !data?.status || !data?.data?.authorization_url) {
+      console.error("[paystack/subscribe] Paystack initialize failed:", {
+        status: res.status,
+        message: data?.message,
+        organizationId,
+        tier,
+        interval,
+        planCode,
+      });
       return NextResponse.json(
-        { error: data.message || "Failed to initialize Paystack checkout." },
+        { error: data?.message || "Failed to initialize Paystack checkout." },
         { status: 502 }
       );
     }
@@ -81,7 +97,8 @@ export async function POST(req: Request) {
       authorization_url: data.data.authorization_url,
       reference: data.data.reference,
     });
-  } catch {
+  } catch (err) {
+    console.error("[paystack/subscribe] Unexpected error:", err);
     return NextResponse.json({ error: "Unexpected server error." }, { status: 500 });
   }
 }

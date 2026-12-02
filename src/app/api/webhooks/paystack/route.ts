@@ -113,41 +113,68 @@ async function syncOrganizationSubscription(params: {
     updateFields.paystack_subscription_code = subscriptionCode;
   }
 
-  if (organizationId) {
+  const trimmedOrgId = organizationId?.trim();
+  const trimmedCustomerCode = customerCode?.trim();
+  const normalizedEmail = customerEmail?.trim().toLowerCase();
+
+  if (trimmedOrgId) {
     const { data, error } = await supabaseAdmin
       .from('organizations')
       .update(updateFields)
-      .eq('id', organizationId)
+      .eq('id', trimmedOrgId)
       .select('id, plan_tier, subscription_status')
       .maybeSingle();
 
-    if (error) throw new Error(error.message);
-    return data;
-  }
-
-  if (customerCode) {
-    const { data, error } = await supabaseAdmin
-      .from('organizations')
-      .update(updateFields)
-      .eq('paystack_customer_code', customerCode)
-      .select('id, plan_tier, subscription_status')
-      .maybeSingle();
-
-    if (error) throw new Error(error.message);
+    if (error) {
+      console.error('[paystack/webhook] Failed updating org by id:', error.message);
+      throw new Error(error.message);
+    }
     if (data) return data;
   }
 
-  if (customerEmail) {
+  if (trimmedCustomerCode) {
     const { data, error } = await supabaseAdmin
       .from('organizations')
       .update(updateFields)
-      .eq('contact_email', customerEmail)
+      .eq('paystack_customer_code', trimmedCustomerCode)
       .select('id, plan_tier, subscription_status')
       .maybeSingle();
 
-    if (error) throw new Error(error.message);
-    return data;
+    if (error) {
+      console.error(
+        '[paystack/webhook] Failed updating org by customer_code:',
+        error.message
+      );
+      throw new Error(error.message);
+    }
+    if (data) return data;
   }
+
+  if (normalizedEmail) {
+    const { data, error } = await supabaseAdmin
+      .from('organizations')
+      .update(updateFields)
+      .ilike('contact_email', normalizedEmail)
+      .select('id, plan_tier, subscription_status')
+      .maybeSingle();
+
+    if (error) {
+      console.error(
+        '[paystack/webhook] Failed updating org by contact_email:',
+        error.message
+      );
+      throw new Error(error.message);
+    }
+    if (data) return data;
+  }
+
+  console.warn('[paystack/webhook] No matching organization found for subscription sync', {
+    organizationId: trimmedOrgId || null,
+    customerCode: trimmedCustomerCode || null,
+    customerEmail: normalizedEmail || null,
+    planCode: planCode || null,
+    status,
+  });
 
   return null;
 }

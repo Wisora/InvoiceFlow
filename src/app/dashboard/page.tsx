@@ -229,9 +229,43 @@ function DashboardContent() {
     router.replace('/dashboard?tab=billing', { scroll: false });
   }, [router]);
 
+  const verifyCheckoutReference = useCallback(
+    async (reference?: string | null, orgId?: string | null): Promise<boolean> => {
+      const trimmedRef = reference?.trim();
+      if (!trimmedRef) return false;
+
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const token = sessionData.session?.access_token;
+
+        const res = await fetch('/api/paystack/verify', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            reference: trimmedRef,
+            organizationId: orgId ?? organization?.id ?? undefined,
+          }),
+        });
+
+        if (!res.ok) return false;
+        const data = (await res.json()) as { active?: boolean; verified?: boolean };
+        return Boolean(data.active || data.verified);
+      } catch {
+        return false;
+      }
+    },
+    [organization?.id]
+  );
+
   const handleRefreshSubscriptionStatus = useCallback(async () => {
     setRefreshingStatus(true);
     try {
+      const refParam =
+        searchParams.get('reference') || searchParams.get('trxref') || null;
+      await verifyCheckoutReference(refParam, organization?.id);
       const latestOrg = await loadWorkspaceData();
       if (latestOrg?.subscription_status === 'active' && latestOrg?.plan_tier) {
         setVerifyingCheckout(false);
@@ -241,16 +275,24 @@ function DashboardContent() {
     } finally {
       setRefreshingStatus(false);
     }
-  }, [loadWorkspaceData, clearBillingQueryParams]);
+  }, [
+    searchParams,
+    verifyCheckoutReference,
+    organization?.id,
+    loadWorkspaceData,
+    clearBillingQueryParams,
+  ]);
 
   useEffect(() => {
     loadWorkspaceData();
   }, [loadWorkspaceData]);
 
-  // Handle Paystack callback query params (?tab=billing or ?status=verifying)
+  // Handle Paystack callback query params (?tab=billing or ?status=verifying&reference=...)
   useEffect(() => {
     const tabParam = searchParams.get('tab');
     const statusParam = searchParams.get('status');
+    const refParam =
+      searchParams.get('reference') || searchParams.get('trxref') || null;
 
     if (tabParam === 'billing') {
       setActiveTab('billing');
@@ -259,15 +301,20 @@ function DashboardContent() {
     if (statusParam === 'verifying') {
       setActiveTab('billing');
       setVerifyingCheckout(true);
-      loadWorkspaceData().then((latestOrg) => {
+
+      (async () => {
+        if (refParam) {
+          await verifyCheckoutReference(refParam);
+        }
+        const latestOrg = await loadWorkspaceData();
         if (latestOrg?.subscription_status === 'active' && latestOrg?.plan_tier) {
           setVerifyingCheckout(false);
           setShowConfirmedBanner(true);
           clearBillingQueryParams();
         }
-      });
+      })();
     }
-  }, [searchParams, loadWorkspaceData, clearBillingQueryParams]);
+  }, [searchParams, verifyCheckoutReference, loadWorkspaceData, clearBillingQueryParams]);
 
   // Brief automatic poll (up to 5 checks every 2s) while verifying checkout return
   useEffect(() => {
@@ -275,9 +322,14 @@ function DashboardContent() {
 
     let attempts = 0;
     const maxAttempts = 5;
+    const refParam =
+      searchParams.get('reference') || searchParams.get('trxref') || null;
 
     const timer = setInterval(async () => {
       attempts += 1;
+      if (refParam) {
+        await verifyCheckoutReference(refParam, organization?.id);
+      }
       const latestOrg = await loadWorkspaceData();
 
       if (latestOrg?.subscription_status === 'active' && latestOrg?.plan_tier) {
@@ -294,7 +346,14 @@ function DashboardContent() {
     }, 2000);
 
     return () => clearInterval(timer);
-  }, [verifyingCheckout, loadWorkspaceData, clearBillingQueryParams]);
+  }, [
+    verifyingCheckout,
+    searchParams,
+    verifyCheckoutReference,
+    organization?.id,
+    loadWorkspaceData,
+    clearBillingQueryParams,
+  ]);
 
   // Resolve current plan definition & feature limits
   const activePlan = useMemo(() => {
@@ -817,7 +876,7 @@ function DashboardContent() {
                   Confirming your Paystack subscription...
                 </p>
                 <p className="mt-0.5 text-amber-200/85">
-                  Checkout completed—waiting for the Paystack webhook to update your workspace plan in Supabase.
+                  Checkout completed—verifying payment and syncing your workspace plan in Supabase.
                 </p>
               </div>
             </div>
@@ -1767,3 +1826,7 @@ export default function DashboardPage() {
     </Suspense>
   );
 }
+```[cite: 1]
+
+### Recommended Next Step
+If you don't already have an `/api/paystack/verify` route (or `PricingSection` component), share `PricingSection` next—or let me know if you'd like me to write `/api/paystack/verify` so returning from Paystack checkout with `?reference=...` immediately verifies with Paystack and updates `public.organizations` in Supabase.
