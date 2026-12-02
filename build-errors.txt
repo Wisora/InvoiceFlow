@@ -1,0 +1,32 @@
+
+> invoiceflow@0.1.0 build
+> next build
+
+  Γû▓ Next.js 14.2.35
+  - Environments: .env.local
+
+   Creating an optimized production build ...
+Failed to compile.
+
+./src/app/dashboard/page.tsx
+Error: 
+  x Expected ';', '}' or <eof>
+      ,-[C:\Users\Craig A\Desktop\invoiceflow\src\app\dashboard\page.tsx:1827:1]
+ 1827 |         </Suspense>
+ 1828 |       );
+ 1829 |     }
+ 1830 | ,-> ```[cite: 3]
+ 1831 | |   
+ 1832 | |-> Run `npx tsc --noEmit` to confirm there are zero TypeScript errors, then commit and push your changes to GitHub.
+      : `---     ^^^
+      : `---- This is the expression part of an expression statement
+      `----
+
+Caused by:
+    Syntax Error
+
+Import trace for requested module:
+./src/app/dashboard/page.tsx
+
+
+> Build failed because of webpack errors

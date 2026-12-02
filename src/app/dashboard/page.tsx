@@ -1772,6 +1772,7 @@ function DashboardContent() {
                   userEmail={userEmail}
                   organizationId={organization.id}
                   currentTier={organization.plan_tier ?? null}
+                  currentInterval={organization.billing_interval ?? null}
                 />
               </div>
             ) : (
@@ -1826,7 +1827,3 @@ export default function DashboardPage() {
     </Suspense>
   );
 }
-```[cite: 1]
-
-### Recommended Next Step
-If you don't already have an `/api/paystack/verify` route (or `PricingSection` component), share `PricingSection` next—or let me know if you'd like me to write `/api/paystack/verify` so returning from Paystack checkout with `?reference=...` immediately verifies with Paystack and updates `public.organizations` in Supabase.
