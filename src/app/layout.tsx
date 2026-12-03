@@ -38,7 +38,7 @@ export default function RootLayout({
       lang="en"
       className={`dark ${plusJakartaSans.variable} ${jetbrainsMono.variable}`}
     >
-      <body className="min-h-screen bg-slate-950 font-sans text-slate-100 antialiased selection:bg-emerald-500/30 selection:text-emerald-100">
+      <body className="flex min-h-screen flex-col bg-slate-950 font-sans text-slate-100 antialiased selection:bg-emerald-500/30 selection:text-emerald-100">
         <div
           aria-hidden="true"
           className="pointer-events-none fixed inset-0 -z-10 overflow-hidden"
@@ -46,7 +46,7 @@ export default function RootLayout({
           <div className="absolute -top-40 left-1/2 h-[540px] w-[960px] -translate-x-1/2 rounded-full bg-emerald-500/[0.06] blur-3xl" />
           <div className="absolute bottom-0 right-0 h-[420px] w-[620px] rounded-full bg-sky-500/[0.04] blur-3xl" />
         </div>
-        {children}
+        <div className="flex flex-1 flex-col">{children}</div>
       </body>
     </html>
   );
