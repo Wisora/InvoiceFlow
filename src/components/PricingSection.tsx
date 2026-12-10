@@ -6,6 +6,7 @@ import { Check, Loader2, Globe, Sparkles } from "lucide-react";
 export type PlanTier = "starter" | "growth" | "scale";
 export type BillingInterval = "monthly" | "annual";
 export type DisplayCurrency = "ZAR" | "USD";
+export type CheckoutRegion = "za" | "international";
 
 interface PricingSectionProps {
   userEmail: string;
@@ -103,12 +104,17 @@ export function PricingSection({
 }: PricingSectionProps) {
   const [interval, setInterval] = useState<BillingInterval>("monthly");
   const [currency, setCurrency] = useState<DisplayCurrency>("ZAR");
-  const [loadingTier, setLoadingTier] = useState<PlanTier | null>(null);
+  const [loadingAction, setLoadingAction] = useState<{
+    tier: PlanTier;
+    region: CheckoutRegion;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  async function handleSubscribe(tier: PlanTier) {
+  async function handleSubscribe(tier: PlanTier, region: CheckoutRegion) {
     setError(null);
-    setLoadingTier(tier);
+    setLoadingAction({ tier, region });
+
+    const checkoutCurrency: DisplayCurrency = region === "za" ? "ZAR" : "USD";
 
     try {
       const response = await fetch("/api/paystack/subscribe", {
@@ -119,6 +125,8 @@ export function PricingSection({
           organizationId: organizationId.trim(),
           tier,
           interval,
+          currency: checkoutCurrency,
+          checkoutRegion: region,
         }),
       });
 
@@ -131,7 +139,7 @@ export function PricingSection({
       window.location.href = data.authorization_url;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unexpected checkout error.");
-      setLoadingTier(null);
+      setLoadingAction(null);
     }
   }
 
@@ -207,8 +215,9 @@ export function PricingSection({
 
         {currency === "USD" && (
           <p className="mt-3 text-xs text-slate-500">
-            Approximate USD estimates shown for international convenience. All cards are securely
-            billed in <span className="font-medium text-slate-700">ZAR</span> via Paystack.
+            Approximate USD estimates shown for international convenience. Choose{" "}
+            <span className="font-medium text-slate-700">South Africa (ZAR)</span> or{" "}
+            <span className="font-medium text-slate-700">International (USD)</span> below.
           </p>
         )}
       </div>
@@ -225,7 +234,11 @@ export function PricingSection({
           const isCurrent =
             currentTier === plan.tier &&
             (currentInterval ? currentInterval === interval : true);
-          const isLoading = loadingTier === plan.tier;
+          const isAnyLoading = loadingAction !== null;
+          const isLoadingZa =
+            loadingAction?.tier === plan.tier && loadingAction.region === "za";
+          const isLoadingIntl =
+            loadingAction?.tier === plan.tier && loadingAction.region === "international";
 
           const primaryDisplay =
             currency === "ZAR"
@@ -289,29 +302,62 @@ export function PricingSection({
                 </ul>
               </div>
 
-              <button
-                type="button"
-                disabled={isCurrent || loadingTier !== null}
-                onClick={() => handleSubscribe(plan.tier)}
-                className={`mt-8 flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold transition ${
-                  isCurrent
-                    ? "cursor-default border border-slate-200 bg-slate-100 text-slate-500"
-                    : plan.popular
-                      ? "bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60"
-                      : "border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 disabled:opacity-60"
-                }`}
-              >
-                {isLoading ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Redirecting to Paystack...
-                  </>
-                ) : isCurrent ? (
-                  "Current Plan"
+              <div className="mt-8 space-y-2.5">
+                {isCurrent ? (
+                  <button
+                    type="button"
+                    disabled
+                    className="flex w-full cursor-default items-center justify-center rounded-xl border border-slate-200 bg-slate-100 px-4 py-3 text-sm font-semibold text-slate-500"
+                  >
+                    Current Plan
+                  </button>
                 ) : (
-                  `Get Started with ${plan.name}`
+                  <>
+                    <button
+                      type="button"
+                      disabled={isAnyLoading}
+                      onClick={() => handleSubscribe(plan.tier, "za")}
+                      className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold transition ${
+                        plan.popular
+                          ? "bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60"
+                          : "border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 disabled:opacity-60"
+                      }`}
+                    >
+                      {isLoadingZa ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Redirecting to ZAR Checkout...
+                        </>
+                      ) : (
+                        `South Africa (ZAR) · ${formatZar(
+                          interval === "monthly" ? activePrice.zarMonthly : activePrice.zarBilled
+                        )}`
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isAnyLoading}
+                      onClick={() => handleSubscribe(plan.tier, "international")}
+                      className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-300 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-800 transition hover:bg-slate-100 disabled:opacity-60"
+                    >
+                      {isLoadingIntl ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Redirecting to International Checkout...
+                        </>
+                      ) : (
+                        <>
+                          <Globe className="h-4 w-4 text-slate-600" />
+                          {`International (USD) · ${formatUsd(
+                            interval === "monthly" ? activePrice.usdMonthly : activePrice.usdBilled
+                          )}`}
+                        </>
+                      )}
+                    </button>
+                  </>
                 )}
-              </button>
+              </div>
             </div>
           );
         })}

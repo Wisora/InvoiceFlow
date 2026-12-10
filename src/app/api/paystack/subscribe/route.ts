@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import {
-  getPlanByTierAndInterval,
+  resolveCheckoutPlan,
   type BillingInterval,
+  type CheckoutRegion,
+  type DisplayCurrency,
   type PlanTier,
 } from "@/lib/paystack-plans";
 
@@ -12,6 +14,8 @@ interface SubscribeRequestBody {
   organizationId?: string;
   tier?: PlanTier;
   interval?: BillingInterval;
+  currency?: DisplayCurrency;
+  checkoutRegion?: CheckoutRegion;
 }
 
 export async function POST(req: Request) {
@@ -29,6 +33,10 @@ export async function POST(req: Request) {
     const organizationId = body.organizationId?.trim();
     const tier = body.tier;
     const interval = body.interval;
+    const region: CheckoutRegion =
+      body.checkoutRegion === "international" || body.currency === "USD"
+        ? "international"
+        : "za";
 
     if (!email || !organizationId || !tier || !interval) {
       return NextResponse.json(
@@ -37,16 +45,15 @@ export async function POST(req: Request) {
       );
     }
 
-    const selected = getPlanByTierAndInterval(tier, interval);
-    if (!selected) {
+    const resolved = resolveCheckoutPlan(tier, interval, region);
+    if (!resolved) {
       return NextResponse.json(
         { error: "Unknown plan tier or interval." },
         { status: 400 }
       );
     }
 
-    const planCode = selected.planCode?.trim();
-    if (!planCode) {
+    if (!resolved.planCode) {
       return NextResponse.json(
         { error: `Plan code not configured for ${tier} (${interval}).` },
         { status: 500 }
@@ -65,14 +72,18 @@ export async function POST(req: Request) {
       },
       body: JSON.stringify({
         email,
-        amount: Math.round(selected.priceZar * 100), // Paystack expects ZAR in minor units (cents)
-        currency: "ZAR",
-        plan: planCode,
+        amount: Math.round(resolved.chargeAmountMajor * 100),
+        currency: resolved.chargeCurrency,
+        plan: resolved.planCode,
         callback_url: `${appUrl}/dashboard?tab=billing&status=verifying`,
         metadata: {
           organization_id: organizationId,
           tier,
           interval,
+          checkout_region: region,
+          display_currency:
+            body.currency ?? (region === "international" ? "USD" : "ZAR"),
+          charged_currency: resolved.chargeCurrency,
         },
       }),
     });
@@ -85,7 +96,8 @@ export async function POST(req: Request) {
         organizationId,
         tier,
         interval,
-        planCode,
+        region,
+        planCode: resolved.planCode,
       });
       return NextResponse.json(
         { error: data?.message || "Failed to initialize Paystack checkout." },

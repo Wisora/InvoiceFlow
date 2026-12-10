@@ -3,6 +3,7 @@
 export type PlanTier = "starter" | "growth" | "scale";
 export type BillingInterval = "monthly" | "annual";
 export type DisplayCurrency = "ZAR" | "USD";
+export type CheckoutRegion = "za" | "international";
 
 export interface PlanDefinition {
   id: `${PlanTier}_${BillingInterval}`;
@@ -19,8 +20,10 @@ export interface PlanDefinition {
   approxUsdTotal: number;
   /** Effective monthly approximate USD amount for display */
   approxUsdMonthly: number;
-  /** Paystack plan code (PLN_...) from server environment variables */
+  /** Paystack ZAR plan code (PLN_...) from server environment variables */
   planCode: string;
+  /** Optional Paystack USD plan code (PLN_...) if USD settlement is enabled */
+  usdPlanCode: string;
   limits: {
     maxActiveInvoices: number | null; // null = unlimited
     csvImport: boolean;
@@ -30,6 +33,13 @@ export interface PlanDefinition {
     multiWorkspace: boolean;
   };
   features: string[];
+}
+
+export interface ResolvedCheckoutPlan {
+  plan: PlanDefinition;
+  planCode: string;
+  chargeCurrency: DisplayCurrency;
+  chargeAmountMajor: number;
 }
 
 function getPlanEnvCode(envVarName: string): string {
@@ -49,6 +59,7 @@ export function buildPaystackPlans(): PlanDefinition[] {
       approxUsdTotal: 17,
       approxUsdMonthly: 17,
       planCode: getPlanEnvCode("PAYSTACK_PLAN_STARTER_MONTHLY"),
+      usdPlanCode: getPlanEnvCode("PAYSTACK_PLAN_STARTER_MONTHLY_USD"),
       limits: {
         maxActiveInvoices: 50,
         csvImport: false,
@@ -75,6 +86,7 @@ export function buildPaystackPlans(): PlanDefinition[] {
       approxUsdTotal: 168,
       approxUsdMonthly: 14,
       planCode: getPlanEnvCode("PAYSTACK_PLAN_STARTER_ANNUAL"),
+      usdPlanCode: getPlanEnvCode("PAYSTACK_PLAN_STARTER_ANNUAL_USD"),
       limits: {
         maxActiveInvoices: 50,
         csvImport: false,
@@ -102,6 +114,7 @@ export function buildPaystackPlans(): PlanDefinition[] {
       approxUsdTotal: 44,
       approxUsdMonthly: 44,
       planCode: getPlanEnvCode("PAYSTACK_PLAN_GROWTH_MONTHLY"),
+      usdPlanCode: getPlanEnvCode("PAYSTACK_PLAN_GROWTH_MONTHLY_USD"),
       limits: {
         maxActiveInvoices: 500,
         csvImport: true,
@@ -130,6 +143,7 @@ export function buildPaystackPlans(): PlanDefinition[] {
       approxUsdTotal: 432,
       approxUsdMonthly: 36,
       planCode: getPlanEnvCode("PAYSTACK_PLAN_GROWTH_ANNUAL"),
+      usdPlanCode: getPlanEnvCode("PAYSTACK_PLAN_GROWTH_ANNUAL_USD"),
       limits: {
         maxActiveInvoices: 500,
         csvImport: true,
@@ -157,6 +171,7 @@ export function buildPaystackPlans(): PlanDefinition[] {
       approxUsdTotal: 99,
       approxUsdMonthly: 99,
       planCode: getPlanEnvCode("PAYSTACK_PLAN_SCALE_MONTHLY"),
+      usdPlanCode: getPlanEnvCode("PAYSTACK_PLAN_SCALE_MONTHLY_USD"),
       limits: {
         maxActiveInvoices: null,
         csvImport: true,
@@ -184,6 +199,7 @@ export function buildPaystackPlans(): PlanDefinition[] {
       approxUsdTotal: 960,
       approxUsdMonthly: 80,
       planCode: getPlanEnvCode("PAYSTACK_PLAN_SCALE_ANNUAL"),
+      usdPlanCode: getPlanEnvCode("PAYSTACK_PLAN_SCALE_ANNUAL_USD"),
       limits: {
         maxActiveInvoices: null,
         csvImport: true,
@@ -214,12 +230,40 @@ export function getPlanByTierAndInterval(
   );
 }
 
+export function resolveCheckoutPlan(
+  tier: PlanTier,
+  interval: BillingInterval,
+  region: CheckoutRegion = "za"
+): ResolvedCheckoutPlan | null {
+  const plan = getPlanByTierAndInterval(tier, interval);
+  if (!plan) return null;
+
+  // Use dedicated USD plan if configured; otherwise fall back to ZAR plan so Paystack never rejects currency mismatch
+  if (region === "international" && plan.usdPlanCode.length > 0) {
+    return {
+      plan,
+      planCode: plan.usdPlanCode,
+      chargeCurrency: "USD",
+      chargeAmountMajor: plan.approxUsdTotal,
+    };
+  }
+
+  return {
+    plan,
+    planCode: plan.planCode,
+    chargeCurrency: "ZAR",
+    chargeAmountMajor: plan.priceZar,
+  };
+}
+
 export function getPlanByCode(planCode?: string | null): PlanDefinition | null {
   const normalized = planCode?.trim();
   if (!normalized) return null;
   return (
     buildPaystackPlans().find(
-      (p) => p.planCode.length > 0 && p.planCode === normalized
+      (p) =>
+        (p.planCode.length > 0 && p.planCode === normalized) ||
+        (p.usdPlanCode.length > 0 && p.usdPlanCode === normalized)
     ) ?? null
   );
 }
