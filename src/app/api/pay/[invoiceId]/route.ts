@@ -15,9 +15,17 @@ interface ConfirmPaymentBody {
   reference?: string;
 }
 
+const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
+
 function normalizeCurrencyCode(raw?: string | null): string {
   const cleaned = (raw ?? 'ZAR').trim().toUpperCase();
   return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'ZAR';
+}
+
+function toPaystackMinorUnits(amount: number, currencyCode: string): number {
+  const safeAmount = Number.isFinite(amount) ? amount : 0;
+  const multiplier = ZERO_DECIMAL_CURRENCIES.has(currencyCode) ? 1 : 100;
+  return Math.round(safeAmount * multiplier);
 }
 
 export async function GET(
@@ -46,7 +54,7 @@ export async function GET(
         promised_pay_date,
         dispute_note,
         client:clients(id, name, company, email, phone),
-        organization:organizations(id, name, contact_email, default_currency)
+        organization:organizations(id, name, default_currency)
       `
       )
       .eq('id', invoiceId)
@@ -169,7 +177,10 @@ export async function POST(
       }
 
       const expectedCurrency = normalizeCurrencyCode(existing.currency);
-      const expectedMinorUnits = Math.round(Number(existing.amount) * 100);
+      const expectedMinorUnits = toPaystackMinorUnits(
+        Number(existing.amount),
+        expectedCurrency
+      );
 
       // If PAYSTACK_SECRET_KEY is configured, verify status, currency, and minor-unit amount
       const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim();
