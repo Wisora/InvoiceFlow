@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Loader2, Plus, Trash2, UserPlus, X } from 'lucide-react';
 import { supabase } from '@/lib/supabaseClient';
 import { formatCurrency, getTodayIsoDate } from '@/lib/formatters';
@@ -13,6 +13,24 @@ interface CreateInvoiceModalProps {
   clients: Client[];
   onClose: () => void;
   onCreated: (payload: { client?: Client; invoice: Invoice }) => void;
+}
+
+const CURRENCY_OPTIONS: Array<{ code: string; label: string }> = [
+  { code: 'ZAR', label: 'ZAR (R)' },
+  { code: 'USD', label: 'USD ($)' },
+  { code: 'EUR', label: 'EUR (€)' },
+  { code: 'GBP', label: 'GBP (£)' },
+  { code: 'CAD', label: 'CAD ($)' },
+  { code: 'AUD', label: 'AUD ($)' },
+  { code: 'NGN', label: 'NGN (₦)' },
+  { code: 'KES', label: 'KES (KSh)' },
+  { code: 'GHS', label: 'GHS (₵)' },
+  { code: 'JPY', label: 'JPY (¥)' },
+];
+
+function normalizeCurrencyCode(raw?: string | null): string {
+  const cleaned = (raw ?? 'ZAR').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'ZAR';
 }
 
 export default function CreateInvoiceModal({
@@ -39,7 +57,7 @@ export default function CreateInvoiceModal({
     `INV-${new Date().getFullYear()}-${String(Math.floor(1000 + Math.random() * 9000))}`
   );
   const [description, setDescription] = useState('Monthly Retainer & Platform Services');
-  const [currency, setCurrency] = useState(defaultCurrency || 'ZAR');
+  const [currency, setCurrency] = useState(normalizeCurrencyCode(defaultCurrency));
   const [issueDate, setIssueDate] = useState(getTodayIsoDate());
   const [dueDate, setDueDate] = useState(() => {
     const d = new Date();
@@ -54,7 +72,25 @@ export default function CreateInvoiceModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Sync currency and ensure a valid default client selection whenever the modal opens
+  useEffect(() => {
+    if (!open) return;
+    setCurrency(normalizeCurrencyCode(defaultCurrency));
+    setError(null);
+
+    if (clients.length > 0) {
+      setSelectedClientId((prev) =>
+        prev && clients.some((c) => c.id === prev) ? prev : clients[0].id
+      );
+    } else {
+      setClientMode('new');
+      setSelectedClientId('');
+    }
+  }, [open, defaultCurrency, clients]);
+
   if (!open) return null;
+
+  const normalizedCurrency = normalizeCurrencyCode(currency);
 
   const totalAmount = lineItems.reduce(
     (sum, item) => sum + (Number(item.quantity) || 0) * (Number(item.unit_price) || 0),
@@ -90,7 +126,10 @@ export default function CreateInvoiceModal({
       return;
     }
 
-    if ((clientMode === 'new' || !selectedClientId) && (!clientName.trim() || !clientEmail.trim())) {
+    if (
+      (clientMode === 'new' || !selectedClientId) &&
+      (!clientName.trim() || !clientEmail.trim())
+    ) {
       setError('Client name and email are required.');
       return;
     }
@@ -102,7 +141,6 @@ export default function CreateInvoiceModal({
       const token = sessionData.session?.access_token;
       if (!token) {
         setError('Your session expired. Please sign in again.');
-        setSubmitting(false);
         return;
       }
 
@@ -124,7 +162,7 @@ export default function CreateInvoiceModal({
           },
           invoiceNumber: invoiceNumber.trim(),
           description: description.trim(),
-          currency: currency.toUpperCase(),
+          currency: normalizedCurrency,
           status,
           issueDate,
           dueDate,
@@ -200,7 +238,7 @@ export default function CreateInvoiceModal({
                   <button
                     type="button"
                     onClick={() => setClientMode('existing')}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                       clientMode === 'existing'
                         ? 'bg-slate-800 text-slate-100'
                         : 'text-slate-400 hover:text-slate-200'
@@ -211,7 +249,7 @@ export default function CreateInvoiceModal({
                   <button
                     type="button"
                     onClick={() => setClientMode('new')}
-                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                       clientMode === 'new'
                         ? 'bg-slate-800 text-slate-100'
                         : 'text-slate-400 hover:text-slate-200'
@@ -282,7 +320,7 @@ export default function CreateInvoiceModal({
                     value={clientPhone}
                     onChange={(e) => setClientPhone(e.target.value)}
                     placeholder="+27821234567"
-                    className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 text-sm font-mono text-slate-100 placeholder:text-slate-600 focus:border-emerald-500/60 focus:outline-none"
+                    className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-600 focus:border-emerald-500/60 focus:outline-none"
                   />
                 </div>
               </div>
@@ -302,23 +340,21 @@ export default function CreateInvoiceModal({
                   required
                   value={invoiceNumber}
                   onChange={(e) => setInvoiceNumber(e.target.value)}
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 text-sm font-mono text-slate-100 focus:border-emerald-500/60 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500/60 focus:outline-none"
                 />
               </div>
               <div>
                 <label className="mb-1 block text-xs text-slate-400">Currency</label>
                 <select
-                  value={currency}
+                  value={normalizedCurrency}
                   onChange={(e) => setCurrency(e.target.value)}
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 text-sm font-mono text-slate-100 focus:border-emerald-500/60 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500/60 focus:outline-none"
                 >
-                  <option value="ZAR">ZAR (R)</option>
-                  <option value="USD">USD ($)</option>
-                  <option value="NGN">NGN (₦)</option>
-                  <option value="KES">KES (KSh)</option>
-                  <option value="GHS">GHS (₵)</option>
-                  <option value="GBP">GBP (£)</option>
-                  <option value="EUR">EUR (€)</option>
+                  {CURRENCY_OPTIONS.map((opt) => (
+                    <option key={opt.code} value={opt.code}>
+                      {opt.label}
+                    </option>
+                  ))}
                 </select>
               </div>
               <div>
@@ -354,7 +390,7 @@ export default function CreateInvoiceModal({
                   required
                   value={issueDate}
                   onChange={(e) => setIssueDate(e.target.value)}
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 text-sm font-mono text-slate-100 focus:border-emerald-500/60 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500/60 focus:outline-none"
                 />
               </div>
               <div>
@@ -364,7 +400,7 @@ export default function CreateInvoiceModal({
                   required
                   value={dueDate}
                   onChange={(e) => setDueDate(e.target.value)}
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 text-sm font-mono text-slate-100 focus:border-emerald-500/60 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500/60 focus:outline-none"
                 />
               </div>
             </div>
@@ -387,7 +423,7 @@ export default function CreateInvoiceModal({
             <div className="space-y-2.5">
               {lineItems.map((item, idx) => (
                 <div
-                  key={idx}
+                  key={`${idx}-${item.description}`}
                   className="grid grid-cols-12 items-center gap-2 rounded-xl border border-slate-800/70 bg-slate-900/40 p-2.5"
                 >
                   <input
@@ -411,7 +447,7 @@ export default function CreateInvoiceModal({
                         quantity: Number.parseInt(e.target.value, 10) || 1,
                       })
                     }
-                    className="col-span-2 rounded-lg border border-slate-800 bg-slate-950/70 px-2 py-1.5 text-right text-xs font-mono tabular-nums text-slate-100 focus:border-emerald-500/60 focus:outline-none"
+                    className="col-span-2 rounded-lg border border-slate-800 bg-slate-950/70 px-2 py-1.5 text-right font-mono text-xs tabular-nums text-slate-100 focus:border-emerald-500/60 focus:outline-none"
                   />
                   <input
                     type="number"
@@ -424,7 +460,7 @@ export default function CreateInvoiceModal({
                         unit_price: Number.parseFloat(e.target.value) || 0,
                       })
                     }
-                    className="col-span-3 rounded-lg border border-slate-800 bg-slate-950/70 px-2 py-1.5 text-right text-xs font-mono tabular-nums text-slate-100 focus:border-emerald-500/60 focus:outline-none"
+                    className="col-span-3 rounded-lg border border-slate-800 bg-slate-950/70 px-2 py-1.5 text-right font-mono text-xs tabular-nums text-slate-100 focus:border-emerald-500/60 focus:outline-none"
                   />
                   <button
                     type="button"
@@ -442,7 +478,7 @@ export default function CreateInvoiceModal({
             <div className="flex items-center justify-between rounded-xl border border-slate-800/80 bg-slate-900/60 px-4 py-3">
               <span className="text-xs font-medium text-slate-400">Invoice Total</span>
               <span className="font-mono text-lg font-bold tabular-nums text-emerald-400">
-                {formatCurrency(totalAmount, currency)}
+                {formatCurrency(totalAmount, normalizedCurrency)}
               </span>
             </div>
           </section>

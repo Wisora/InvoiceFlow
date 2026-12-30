@@ -81,6 +81,46 @@ type OrganizationWithBilling = Organization & {
   paystack_subscription_code?: string | null;
 };
 
+function addToCurrencyMap(
+  map: Map<string, number>,
+  currency: string | null | undefined,
+  amount: number,
+  fallbackCurrency: string
+) {
+  const code = (currency || fallbackCurrency || 'ZAR').toUpperCase();
+  map.set(code, (map.get(code) ?? 0) + amount);
+}
+
+function formatTotalsByCurrency(
+  totals: Map<string, number>,
+  fallbackCurrency: string
+): { primary: string; secondary: string[] } {
+  const safeFallback = (fallbackCurrency || 'ZAR').toUpperCase();
+  const entries = Array.from(totals.entries()).filter(
+    ([, amt]) => Math.abs(amt) > 0
+  );
+
+  if (entries.length === 0) {
+    return { primary: formatCurrency(0, safeFallback), secondary: [] };
+  }
+
+  entries.sort((a, b) => {
+    if (a[0] === safeFallback) return -1;
+    if (b[0] === safeFallback) return 1;
+    return b[1] - a[1];
+  });
+
+  const [primaryCode, primaryAmt] = entries[0];
+  const secondary = entries
+    .slice(1)
+    .map(([code, amt]) => formatCurrency(amt, code));
+
+  return {
+    primary: formatCurrency(primaryAmt, primaryCode),
+    secondary,
+  };
+}
+
 function DashboardContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -124,6 +164,8 @@ function DashboardContent() {
 
   const [toast, setToast] = useState<ToastState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+
+  const baseCurrency = organization?.default_currency || 'ZAR';
 
   const pushToast = useCallback((type: 'success' | 'error', message: string) => {
     const id = Date.now();
@@ -390,7 +432,7 @@ function DashboardContent() {
     return labels;
   }, [clients, invoices]);
 
-  // Compute KPI metrics & active/unpaid invoice counts
+  // Compute KPI metrics grouped by currency to avoid mixing ZAR/USD/EUR sums
   const kpis = useMemo(() => {
     const now = new Date();
     const currentMonth = now.getMonth();
@@ -405,14 +447,15 @@ function DashboardContent() {
       forecastCutoff.getMonth() + 1
     ).padStart(2, '0')}-${String(forecastCutoff.getDate()).padStart(2, '0')}`;
 
-    let totalOutstanding = 0;
+    const outstandingByCurrency = new Map<string, number>();
+    const overdueByCurrency = new Map<string, number>();
+    const collectedByCurrency = new Map<string, number>();
+    const forecastByCurrency = new Map<string, number>();
+
     let outstandingCount = 0;
     let activeInvoiceCount = 0;
-    let overdueAmount = 0;
     let overdueCount = 0;
-    let collectedThisMonth = 0;
     let collectedCount = 0;
-    let forecast14Day = 0;
     let forecastCount = 0;
 
     for (const inv of invoices) {
@@ -428,11 +471,11 @@ function DashboardContent() {
       }
 
       if (effectiveStatus === 'sent' || effectiveStatus === 'overdue') {
-        totalOutstanding += amt;
+        addToCurrencyMap(outstandingByCurrency, inv.currency, amt, baseCurrency);
         outstandingCount += 1;
 
         if (effectiveStatus === 'overdue') {
-          overdueAmount += amt;
+          addToCurrencyMap(overdueByCurrency, inv.currency, amt, baseCurrency);
           overdueCount += 1;
         }
 
@@ -442,10 +485,15 @@ function DashboardContent() {
         if (!hasDispute) {
           const expectedDate = inv.promised_pay_date || inv.due_date;
           if (expectedDate <= forecastCutoffIso && expectedDate >= todayIso) {
-            forecast14Day += amt;
+            addToCurrencyMap(forecastByCurrency, inv.currency, amt, baseCurrency);
             forecastCount += 1;
           } else if (!inv.promised_pay_date && inv.due_date < todayIso) {
-            forecast14Day += amt * 0.5;
+            addToCurrencyMap(
+              forecastByCurrency,
+              inv.currency,
+              amt * 0.5,
+              baseCurrency
+            );
             forecastCount += 1;
           }
         }
@@ -457,24 +505,24 @@ function DashboardContent() {
           paidDate.getMonth() === currentMonth &&
           paidDate.getFullYear() === currentYear
         ) {
-          collectedThisMonth += amt;
+          addToCurrencyMap(collectedByCurrency, inv.currency, amt, baseCurrency);
           collectedCount += 1;
         }
       }
     }
 
     return {
-      totalOutstanding,
+      outstanding: formatTotalsByCurrency(outstandingByCurrency, baseCurrency),
       outstandingCount,
       activeInvoiceCount,
-      overdueAmount,
+      overdue: formatTotalsByCurrency(overdueByCurrency, baseCurrency),
       overdueCount,
-      collectedThisMonth,
+      collected: formatTotalsByCurrency(collectedByCurrency, baseCurrency),
       collectedCount,
-      forecast14Day,
+      forecast: formatTotalsByCurrency(forecastByCurrency, baseCurrency),
       forecastCount,
     };
-  }, [invoices]);
+  }, [invoices, baseCurrency]);
 
   const filteredInvoices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -737,7 +785,6 @@ function DashboardContent() {
     );
   }
 
-  const baseCurrency = organization?.default_currency || 'ZAR';
   const isSubscriptionActive =
     organization?.subscription_status === 'active' &&
     Boolean(organization?.plan_tier);
@@ -1062,8 +1109,13 @@ function DashboardContent() {
                 <Wallet className="h-4 w-4 text-slate-500" />
               </div>
               <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-slate-50">
-                {loading ? '—' : formatCurrency(kpis.totalOutstanding, baseCurrency)}
+                {loading ? '—' : kpis.outstanding.primary}
               </div>
+              {!loading && kpis.outstanding.secondary.length > 0 && (
+                <div className="mt-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
+                  + {kpis.outstanding.secondary.join(' · ')}
+                </div>
+              )}
               <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
                 {kpis.outstandingCount} unpaid invoice
                 {kpis.outstandingCount === 1 ? '' : 's'}
@@ -1076,8 +1128,13 @@ function DashboardContent() {
                 <ShieldAlert className="h-4 w-4 text-rose-400" />
               </div>
               <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-rose-400">
-                {loading ? '—' : formatCurrency(kpis.overdueAmount, baseCurrency)}
+                {loading ? '—' : kpis.overdue.primary}
               </div>
+              {!loading && kpis.overdue.secondary.length > 0 && (
+                <div className="mt-0.5 font-mono text-[11px] text-rose-300/80 tabular-nums">
+                  + {kpis.overdue.secondary.join(' · ')}
+                </div>
+              )}
               <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
                 {kpis.overdueCount} past due date
               </p>
@@ -1089,10 +1146,13 @@ function DashboardContent() {
                 <CheckCircle2 className="h-4 w-4 text-emerald-400" />
               </div>
               <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-emerald-400">
-                {loading
-                  ? '—'
-                  : formatCurrency(kpis.collectedThisMonth, baseCurrency)}
+                {loading ? '—' : kpis.collected.primary}
               </div>
+              {!loading && kpis.collected.secondary.length > 0 && (
+                <div className="mt-0.5 font-mono text-[11px] text-emerald-300/80 tabular-nums">
+                  + {kpis.collected.secondary.join(' · ')}
+                </div>
+              )}
               <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
                 {kpis.collectedCount} settled this month
               </p>
@@ -1104,8 +1164,13 @@ function DashboardContent() {
                 <TrendingUp className="h-4 w-4 text-sky-400" />
               </div>
               <div className="mt-3 font-mono text-2xl font-bold tabular-nums text-sky-300">
-                {loading ? '—' : formatCurrency(kpis.forecast14Day, baseCurrency)}
+                {loading ? '—' : kpis.forecast.primary}
               </div>
+              {!loading && kpis.forecast.secondary.length > 0 && (
+                <div className="mt-0.5 font-mono text-[11px] text-sky-300/80 tabular-nums">
+                  + {kpis.forecast.secondary.join(' · ')}
+                </div>
+              )}
               <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
                 {kpis.forecastCount} due or promised in 14d
               </p>
@@ -1522,12 +1587,22 @@ function DashboardContent() {
                       const clientInvoices = invoices.filter(
                         (i) => i.client_id === client.id
                       );
-                      const openBalance = clientInvoices.reduce((acc, inv) => {
+                      const openBalanceByCurrency = new Map<string, number>();
+                      for (const inv of clientInvoices) {
                         const st = getEffectiveInvoiceStatus(inv);
-                        return st === 'sent' || st === 'overdue'
-                          ? acc + (Number(inv.amount) || 0)
-                          : acc;
-                      }, 0);
+                        if (st === 'sent' || st === 'overdue') {
+                          addToCurrencyMap(
+                            openBalanceByCurrency,
+                            inv.currency,
+                            Number(inv.amount) || 0,
+                            baseCurrency
+                          );
+                        }
+                      }
+                      const openBalance = formatTotalsByCurrency(
+                        openBalanceByCurrency,
+                        baseCurrency
+                      );
 
                       return (
                         <tr key={client.id} className="hover:bg-slate-900/50">
@@ -1566,7 +1641,12 @@ function DashboardContent() {
                             </span>
                           </td>
                           <td className="px-5 py-3.5 text-right font-mono font-semibold tabular-nums text-slate-100">
-                            {formatCurrency(openBalance, baseCurrency)}
+                            <div>{openBalance.primary}</div>
+                            {openBalance.secondary.length > 0 && (
+                              <div className="mt-0.5 text-[11px] font-normal text-slate-400">
+                                + {openBalance.secondary.join(' · ')}
+                              </div>
+                            )}
                           </td>
                         </tr>
                       );

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -42,6 +42,16 @@ export default function CsvImportModal({
   const [error, setError] = useState<string | null>(null);
   const [resultCount, setResultCount] = useState<number | null>(null);
 
+  useEffect(() => {
+    if (!open) {
+      setRawCsv('');
+      setParsedRows([]);
+      setError(null);
+      setResultCount(null);
+      setImporting(false);
+    }
+  }, [open]);
+
   if (!open) return null;
 
   function handleCsvTextChange(text: string) {
@@ -60,6 +70,7 @@ export default function CsvImportModal({
       handleCsvTextChange(content);
     };
     reader.readAsText(file);
+    e.target.value = '';
   }
 
   function downloadSampleTemplate() {
@@ -73,7 +84,13 @@ export default function CsvImportModal({
   }
 
   async function handleCommitImport() {
-    const validRows = parsedRows.filter((r) => r.valid);
+    const validRows = parsedRows
+      .filter((r) => r.valid)
+      .map((r) => ({
+        ...r,
+        currency: (r.currency || 'ZAR').trim().toUpperCase(),
+      }));
+
     if (validRows.length === 0) {
       setError('No valid rows found to import.');
       return;

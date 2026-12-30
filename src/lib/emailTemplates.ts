@@ -22,6 +22,12 @@ export function determineEscalationTier(daysOverdue: number): ReminderTier | nul
   return null;
 }
 
+function sanitizeHttpUrl(url: string): string {
+  const trimmed = url.trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return '#';
+}
+
 export function buildEscalationEmail(input: EscalationTemplateInput): {
   subject: string;
   html: string;
@@ -29,6 +35,8 @@ export function buildEscalationEmail(input: EscalationTemplateInput): {
 } {
   const amountFormatted = formatCurrency(input.amount, input.currency);
   const dueFormatted = formatDate(input.dueDate);
+  const safePayUrl = sanitizeHttpUrl(input.payUrl);
+  const overdueDays = Math.max(1, Math.trunc(input.daysOverdue));
 
   let subject = '';
   let badgeText = '';
@@ -39,7 +47,7 @@ export function buildEscalationEmail(input: EscalationTemplateInput): {
 
   switch (input.tier) {
     case 'upcoming': {
-      const daysLeft = Math.abs(input.daysOverdue);
+      const daysLeft = Math.max(1, Math.abs(Math.trunc(input.daysOverdue)));
       subject = `Upcoming Invoice ${input.invoiceNumber} (${amountFormatted}) — Due ${dueFormatted}`;
       badgeText = `Due in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`;
       badgeBg = '#0f172a';
@@ -58,20 +66,20 @@ export function buildEscalationEmail(input: EscalationTemplateInput): {
       break;
     }
     case 'overdue_friendly': {
-      subject = `Gentle Follow-Up: Invoice ${input.invoiceNumber} is ${input.daysOverdue} day${input.daysOverdue === 1 ? '' : 's'} overdue`;
-      badgeText = `${input.daysOverdue}d Overdue`;
+      subject = `Gentle Follow-Up: Invoice ${input.invoiceNumber} is ${overdueDays} day${overdueDays === 1 ? '' : 's'} overdue`;
+      badgeText = `${overdueDays}d Overdue`;
       badgeBg = '#451a03';
       badgeColor = '#f59e0b';
-      intro = `We hope your week is going well. Our records indicate invoice ${input.invoiceNumber} for ${amountFormatted} passed its due date of ${dueFormatted} (${input.daysOverdue} day${input.daysOverdue === 1 ? '' : 's'} ago).`;
+      intro = `We hope your week is going well. Our records indicate invoice ${input.invoiceNumber} for ${amountFormatted} passed its due date of ${dueFormatted} (${overdueDays} day${overdueDays === 1 ? '' : 's'} ago).`;
       closing = `If payment has already been dispatched, or if you need to propose a new settlement date or flag an issue, please update us via the portal link below.`;
       break;
     }
     case 'overdue_firm': {
-      subject = `Action Required: Invoice ${input.invoiceNumber} (${amountFormatted}) is ${input.daysOverdue} days past due`;
-      badgeText = `${input.daysOverdue}d Past Due — Action Required`;
+      subject = `Action Required: Invoice ${input.invoiceNumber} (${amountFormatted}) is ${overdueDays} days past due`;
+      badgeText = `${overdueDays}d Past Due — Action Required`;
       badgeBg = '#450a0a';
       badgeColor = '#f87171';
-      intro = `Invoice ${input.invoiceNumber} from ${input.organizationName} for ${amountFormatted} is now ${input.daysOverdue} days past its due date of ${dueFormatted} and requires immediate attention.`;
+      intro = `Invoice ${input.invoiceNumber} from ${input.organizationName} for ${amountFormatted} is now ${overdueDays} days past its due date of ${dueFormatted} and requires immediate attention.`;
       closing = `Please settle the outstanding balance today using the secure portal below, or register a confirmed Promise to Pay date / dispute note so our accounts team can update your account.`;
       break;
     }
@@ -127,7 +135,7 @@ export function buildEscalationEmail(input: EscalationTemplateInput): {
           </tr>
         </table>
         <div style="text-align:center;margin:28px 0;">
-          <a href="${escapeHtml(input.payUrl)}" style="display:inline-block;padding:13px 28px;background-color:#10b981;color:#020617;font-size:14px;font-weight:700;text-decoration:none;border-radius:8px;">
+          <a href="${escapeHtml(safePayUrl)}" style="display:inline-block;padding:13px 28px;background-color:#10b981;color:#020617;font-size:14px;font-weight:700;text-decoration:none;border-radius:8px;">
             Review &amp; Pay ${escapeHtml(amountFormatted)}
           </a>
         </div>
@@ -153,7 +161,7 @@ export function buildEscalationEmail(input: EscalationTemplateInput): {
     `Due Date: ${dueFormatted}`,
     `Description: ${input.description}`,
     '',
-    `Pay or update status online: ${input.payUrl}`,
+    `Pay or update status online: ${safePayUrl}`,
     '',
     closing,
   ].join('\n');

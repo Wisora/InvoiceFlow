@@ -4,12 +4,28 @@ import { getTodayIsoDate } from '@/lib/formatters';
 
 export const dynamic = 'force-dynamic';
 
+type RouteContext = {
+  params: Promise<{ invoiceId: string }> | { invoiceId: string };
+};
+
+interface ConfirmPaymentBody {
+  action?: 'promise_to_pay' | 'report_issue' | 'confirm_payment';
+  promised_pay_date?: string;
+  dispute_note?: string;
+  reference?: string;
+}
+
+function normalizeCurrencyCode(raw?: string | null): string {
+  const cleaned = (raw ?? 'ZAR').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'ZAR';
+}
+
 export async function GET(
   _request: NextRequest,
-  context: { params: { invoiceId: string } }
+  context: RouteContext
 ) {
   try {
-    const { invoiceId } = context.params;
+    const { invoiceId } = await context.params;
     const supabaseAdmin = getSupabaseAdmin();
 
     const { data, error } = await supabaseAdmin
@@ -53,22 +69,23 @@ export async function GET(
 
 export async function POST(
   request: NextRequest,
-  context: { params: { invoiceId: string } }
+  context: RouteContext
 ) {
   try {
-    const { invoiceId } = context.params;
-    const body = (await request.json()) as {
-      action: 'promise_to_pay' | 'report_issue' | 'confirm_payment';
-      promised_pay_date?: string;
-      dispute_note?: string;
-      reference?: string;
-    };
+    const { invoiceId } = await context.params;
+
+    let body: ConfirmPaymentBody;
+    try {
+      body = (await request.json()) as ConfirmPaymentBody;
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
+    }
 
     const supabaseAdmin = getSupabaseAdmin();
 
     const { data: existing, error: fetchError } = await supabaseAdmin
       .from('invoices')
-      .select('id, status, amount, currency')
+      .select('id, status, amount, currency, paid_at, paystack_reference')
       .eq('id', invoiceId)
       .maybeSingle();
 
@@ -138,8 +155,24 @@ export async function POST(
         return NextResponse.json({ error: 'Missing payment reference.' }, { status: 400 });
       }
 
-      // If PAYSTACK_SECRET_KEY is configured, verify transaction status directly with Paystack
-      const paystackSecret = process.env.PAYSTACK_SECRET_KEY;
+      if (existing.status === 'paid') {
+        return NextResponse.json({
+          ok: true,
+          alreadyPaid: true,
+          invoice: {
+            id: existing.id,
+            status: existing.status,
+            paid_at: existing.paid_at,
+            paystack_reference: existing.paystack_reference,
+          },
+        });
+      }
+
+      const expectedCurrency = normalizeCurrencyCode(existing.currency);
+      const expectedMinorUnits = Math.round(Number(existing.amount) * 100);
+
+      // If PAYSTACK_SECRET_KEY is configured, verify status, currency, and minor-unit amount
+      const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim();
       if (paystackSecret && !paystackSecret.includes('your_paystack_secret_key')) {
         const verifyRes = await fetch(
           `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
@@ -160,12 +193,32 @@ export async function POST(
 
         const verifyJson = (await verifyRes.json()) as {
           status?: boolean;
-          data?: { status?: string; amount?: number };
+          data?: { status?: string; amount?: number; currency?: string };
         };
 
         if (!verifyJson.status || verifyJson.data?.status !== 'success') {
           return NextResponse.json(
             { error: 'Transaction has not been confirmed as successful by Paystack.' },
+            { status: 400 }
+          );
+        }
+
+        const paidCurrency = normalizeCurrencyCode(verifyJson.data?.currency);
+        if (paidCurrency !== expectedCurrency) {
+          return NextResponse.json(
+            {
+              error: `Payment currency mismatch: expected ${expectedCurrency}, received ${paidCurrency}.`,
+            },
+            { status: 400 }
+          );
+        }
+
+        if (
+          typeof verifyJson.data?.amount === 'number' &&
+          verifyJson.data.amount < expectedMinorUnits
+        ) {
+          return NextResponse.json(
+            { error: 'Paid amount is less than the invoice total.' },
             { status: 400 }
           );
         }

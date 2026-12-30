@@ -112,6 +112,14 @@ export function PricingSection({
 
   async function handleSubscribe(tier: PlanTier, region: CheckoutRegion) {
     setError(null);
+
+    const normalizedEmail = userEmail.trim().toLowerCase();
+    const normalizedOrgId = organizationId.trim();
+    if (!normalizedEmail || !normalizedOrgId) {
+      setError("Missing workspace billing details. Please refresh and try again.");
+      return;
+    }
+
     setLoadingAction({ tier, region });
 
     const checkoutCurrency: DisplayCurrency = region === "za" ? "ZAR" : "USD";
@@ -121,8 +129,8 @@ export function PricingSection({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          email: userEmail.trim().toLowerCase(),
-          organizationId: organizationId.trim(),
+          email: normalizedEmail,
+          organizationId: normalizedOrgId,
           tier,
           interval,
           currency: checkoutCurrency,
@@ -130,7 +138,15 @@ export function PricingSection({
         }),
       });
 
-      const data = await response.json();
+      let data: { authorization_url?: string; error?: string } = {};
+      try {
+        data = (await response.json()) as {
+          authorization_url?: string;
+          error?: string;
+        };
+      } catch {
+        data = {};
+      }
 
       if (!response.ok || !data.authorization_url) {
         throw new Error(data.error || "Could not start Paystack checkout.");
@@ -250,12 +266,14 @@ export function PricingSection({
               ? `${formatUsd(activePrice.usdMonthly)} USD`
               : `${formatZar(activePrice.zarMonthly)} ZAR`;
 
-          const annualBilledNote =
+          const billingNote =
             interval === "annual"
               ? currency === "ZAR"
                 ? `Billed ${formatZar(activePrice.zarBilled)} yearly`
                 : `Billed ${formatZar(activePrice.zarBilled)} ZAR/yr (${formatUsd(activePrice.usdBilled)})`
-              : "Billed monthly in ZAR";
+              : currency === "ZAR"
+                ? "Billed monthly in ZAR"
+                : "Billed monthly (~USD estimate)";
 
           return (
             <div
@@ -288,7 +306,7 @@ export function PricingSection({
                   </div>
 
                   <p className="mt-1.5 text-xs font-medium text-slate-500">
-                    {secondaryDisplay} · {annualBilledNote}
+                    {secondaryDisplay} · {billingNote}
                   </p>
                 </div>
 

@@ -22,15 +22,28 @@ import {
 } from '@/lib/formatters';
 import type { Invoice, LineItem } from '@/lib/types';
 
+const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
+
+function normalizeCurrencyCode(raw?: string | null): string {
+  const cleaned = (raw ?? 'ZAR').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'ZAR';
+}
+
+function toPaystackMinorUnits(amount: number, currencyCode: string): number {
+  const safeAmount = Number.isFinite(amount) ? amount : 0;
+  const multiplier = ZERO_DECIMAL_CURRENCIES.has(currencyCode) ? 1 : 100;
+  return Math.round(safeAmount * multiplier);
+}
+
 export default function PublicInvoicePayPage() {
   const params = useParams<{ invoiceId: string }>();
-  const invoiceId = params?.invoiceId;
+  const invoiceId = params?.invoiceId?.trim();
 
   const [invoice, setInvoice] = useState<Invoice | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Paystack state
+  // Paystack checkout state
   const [paying, setPaying] = useState(false);
   const [paymentMessage, setPaymentMessage] = useState<string | null>(null);
 
@@ -62,12 +75,8 @@ export default function PublicInvoicePayPage() {
       }
 
       setInvoice(json.invoice);
-      if (json.invoice.promised_pay_date) {
-        setPromiseDate(json.invoice.promised_pay_date);
-      }
-      if (json.invoice.dispute_note) {
-        setDisputeNote(json.invoice.dispute_note);
-      }
+      setPromiseDate(json.invoice.promised_pay_date || '');
+      setDisputeNote(json.invoice.dispute_note || '');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load invoice.');
     } finally {
@@ -76,7 +85,7 @@ export default function PublicInvoicePayPage() {
   }, [invoiceId]);
 
   useEffect(() => {
-    loadInvoice();
+    void loadInvoice();
   }, [loadInvoice]);
 
   useEffect(() => {
@@ -93,7 +102,7 @@ export default function PublicInvoicePayPage() {
   async function handlePayNow() {
     if (!invoice) return;
 
-    const publicKey = process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY;
+    const publicKey = process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY?.trim();
     if (!publicKey || publicKey.includes('your_paystack_public_key')) {
       setError(
         'NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY is not configured. Add your Paystack public key to enable live checkout.'
@@ -114,14 +123,19 @@ export default function PublicInvoicePayPage() {
       const PaystackPop = (await import('@paystack/inline-js')).default;
       const paystack = new PaystackPop();
 
-      const reference = `IF-${invoice.invoice_number.replace(/[^a-zA-Z0-9.-]/g, '')}-${Date.now()}`;
-      const amountInMinorUnits = Math.round(Number(invoice.amount) * 100);
+      const currencyCode = normalizeCurrencyCode(invoice.currency);
+      const safeInvNum = invoice.invoice_number.replace(/[^a-zA-Z0-9.-]/g, '');
+      const reference = `IF-${safeInvNum}-${Date.now()}`;
+      const amountInMinorUnits = toPaystackMinorUnits(
+        Number(invoice.amount),
+        currencyCode
+      );
 
       paystack.newTransaction({
         key: publicKey,
-        email: invoice.client?.email || 'billing@invoiceflow.app',
+        email: invoice.client?.email?.trim() || 'billing@invoiceflow.app',
         amount: amountInMinorUnits,
-        currency: (invoice.currency || 'ZAR').toUpperCase(),
+        currency: currencyCode,
         reference,
         metadata: {
           invoice_id: invoice.id,
@@ -136,6 +150,7 @@ export default function PublicInvoicePayPage() {
         },
         onSuccess: async (transaction) => {
           window.clearTimeout(resetTimer);
+          const finalRef = transaction.reference || reference;
           try {
             const confirmRes = await fetch(
               `/api/pay/${encodeURIComponent(invoice.id)}`,
@@ -144,7 +159,7 @@ export default function PublicInvoicePayPage() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   action: 'confirm_payment',
-                  reference: transaction.reference || reference,
+                  reference: finalRef,
                 }),
               }
             );
@@ -158,9 +173,7 @@ export default function PublicInvoicePayPage() {
                   'Payment captured by Paystack; webhook reconciliation is pending.'
               );
             } else {
-              setPaymentMessage(
-                `Payment confirmed (Ref: ${transaction.reference || reference}).`
-              );
+              setPaymentMessage(`Payment confirmed (Ref: ${finalRef}).`);
               await loadInvoice();
             }
           } finally {
@@ -282,6 +295,7 @@ export default function PublicInvoicePayPage() {
     );
   }
 
+  const currencyCode = normalizeCurrencyCode(invoice.currency);
   const lineItems: LineItem[] =
     Array.isArray(invoice.line_items) && invoice.line_items.length > 0
       ? invoice.line_items
@@ -322,21 +336,21 @@ export default function PublicInvoicePayPage() {
 
       {paymentMessage && (
         <div className="mb-5 flex items-center gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
-          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
           <span>{paymentMessage}</span>
         </div>
       )}
 
       {promiseSavedMsg && (
         <div className="mb-5 flex items-center gap-2.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-3 text-xs text-sky-200">
-          <CalendarClock className="h-4 w-4 text-sky-400" />
+          <CalendarClock className="h-4 w-4 shrink-0 text-sky-400" />
           <span>{promiseSavedMsg}</span>
         </div>
       )}
 
       {disputeSavedMsg && (
         <div className="mb-5 flex items-center gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
-          <Flag className="mt-0.5 h-4 w-4 text-amber-400" />
+          <Flag className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
           <span>{disputeSavedMsg}</span>
         </div>
       )}
@@ -357,7 +371,7 @@ export default function PublicInvoicePayPage() {
               {isPaid ? 'Amount Settled' : 'Balance Due'}
             </p>
             <div className="mt-1 font-mono text-3xl font-bold tabular-nums text-slate-50">
-              {formatCurrency(Number(invoice.amount), invoice.currency)}
+              {formatCurrency(Number(invoice.amount), currencyCode)}
             </div>
             <div className="mt-1.5 text-xs">
               {isPaid ? (
@@ -368,12 +382,12 @@ export default function PublicInvoicePayPage() {
               ) : isCancelled ? (
                 <span className="font-semibold text-slate-400">Cancelled</span>
               ) : daysOver > 0 ? (
-                <span className="font-mono font-semibold text-rose-400 tabular-nums">
+                <span className="font-mono font-semibold tabular-nums text-rose-400">
                   Overdue by {daysOver} day{daysOver === 1 ? '' : 's'} (Due{' '}
                   {formatDate(invoice.due_date)})
                 </span>
               ) : (
-                <span className="font-mono text-slate-300 tabular-nums">
+                <span className="font-mono tabular-nums text-slate-300">
                   Due {formatDate(invoice.due_date)}
                 </span>
               )}
@@ -401,7 +415,7 @@ export default function PublicInvoicePayPage() {
               {invoice.client?.company ? ` — ${invoice.client.company}` : ''}
             </p>
             <p className="text-xs text-slate-400">{invoice.client?.email}</p>
-            <p className="mt-1 font-mono text-[11px] text-slate-500 tabular-nums">
+            <p className="mt-1 font-mono text-[11px] tabular-nums text-slate-500">
               Issued {formatDate(invoice.issue_date)}
             </p>
           </div>
@@ -424,18 +438,18 @@ export default function PublicInvoicePayPage() {
               </thead>
               <tbody className="divide-y divide-slate-800/60">
                 {lineItems.map((item, idx) => (
-                  <tr key={idx}>
+                  <tr key={`${item.description}-${idx}`}>
                     <td className="px-4 py-3 text-slate-200">{item.description}</td>
                     <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-300">
                       {item.quantity}
                     </td>
                     <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-300">
-                      {formatCurrency(Number(item.unit_price), invoice.currency)}
+                      {formatCurrency(Number(item.unit_price), currencyCode)}
                     </td>
                     <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums text-slate-100">
                       {formatCurrency(
                         Number(item.quantity) * Number(item.unit_price),
-                        invoice.currency
+                        currencyCode
                       )}
                     </td>
                   </tr>
@@ -443,11 +457,14 @@ export default function PublicInvoicePayPage() {
               </tbody>
               <tfoot className="border-t border-slate-800 bg-slate-950/70">
                 <tr>
-                  <td colSpan={3} className="px-4 py-3 text-right font-semibold text-slate-300">
-                    Total ({invoice.currency})
+                  <td
+                    colSpan={3}
+                    className="px-4 py-3 text-right font-semibold text-slate-300"
+                  >
+                    Total ({currencyCode})
                   </td>
                   <td className="px-4 py-3 text-right font-mono text-sm font-bold tabular-nums text-emerald-400">
-                    {formatCurrency(Number(invoice.amount), invoice.currency)}
+                    {formatCurrency(Number(invoice.amount), currencyCode)}
                   </td>
                 </tr>
               </tfoot>
@@ -486,7 +503,7 @@ export default function PublicInvoicePayPage() {
           {isPaid ? (
             <div className="flex flex-col items-center justify-between gap-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-5 sm:flex-row">
               <div className="flex items-center gap-3">
-                <CheckCircle2 className="h-6 w-6 text-emerald-400" />
+                <CheckCircle2 className="h-6 w-6 shrink-0 text-emerald-400" />
                 <div>
                   <p className="text-sm font-semibold text-emerald-100">
                     Invoice Paid in Full
@@ -496,7 +513,7 @@ export default function PublicInvoicePayPage() {
                   </p>
                 </div>
               </div>
-              <span className="font-mono text-xs text-emerald-200 tabular-nums">
+              <span className="font-mono text-xs tabular-nums text-emerald-200">
                 {formatDate(invoice.paid_at)}
               </span>
             </div>
@@ -521,7 +538,7 @@ export default function PublicInvoicePayPage() {
                 <span>
                   {paying
                     ? 'Launching Paystack Checkout...'
-                    : `Pay Now · ${formatCurrency(Number(invoice.amount), invoice.currency)}`}
+                    : `Pay Now · ${formatCurrency(Number(invoice.amount), currencyCode)}`}
                 </span>
               </button>
 
@@ -554,7 +571,7 @@ export default function PublicInvoicePayPage() {
                     <button
                       type="submit"
                       disabled={savingPromise || !promiseDate}
-                      className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-100 transition-colors hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap"
+                      className="whitespace-nowrap rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-100 transition-colors hover:bg-slate-700 disabled:opacity-50"
                     >
                       {savingPromise ? 'Saving...' : 'Commit'}
                     </button>
@@ -568,8 +585,8 @@ export default function PublicInvoicePayPage() {
                       <span>Discrepancy or PO Question?</span>
                     </div>
                     <p className="mt-1 text-[11px] text-slate-400">
-                      Notify {invoice.organization?.name} directly and pause reminders while
-                      reviewed.
+                      Notify {invoice.organization?.name} directly and pause reminders
+                      while reviewed.
                     </p>
                   </div>
                   <button
@@ -596,7 +613,10 @@ export default function PublicInvoicePayPage() {
         >
           <div className="glass-panel w-full max-w-md rounded-2xl bg-slate-950/95 p-6 shadow-2xl">
             <div className="flex items-center justify-between">
-              <h2 id="report-issue-title" className="text-base font-semibold text-slate-50">
+              <h2
+                id="report-issue-title"
+                className="text-base font-semibold text-slate-50"
+              >
                 Report an Invoice Issue
               </h2>
               <button
@@ -609,8 +629,8 @@ export default function PublicInvoicePayPage() {
               </button>
             </div>
             <p className="mt-1 text-xs text-slate-400">
-              Your note will be surfaced to {invoice.organization?.name} and automated email
-              chasers will be paused.
+              Your note will be surfaced to {invoice.organization?.name} and automated
+              email chasers will be paused.
             </p>
             <form onSubmit={handleIssueSubmit} className="mt-4 space-y-4">
               <textarea

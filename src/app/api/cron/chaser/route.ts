@@ -45,6 +45,11 @@ function normalizeRelation<T>(rel: T | T[] | null | undefined): T | null {
   return Array.isArray(rel) ? (rel[0] ?? null) : rel;
 }
 
+function normalizeCurrencyCode(raw?: string | null): string {
+  const cleaned = (raw ?? 'ZAR').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'ZAR';
+}
+
 export async function GET(request: NextRequest) {
   try {
     const supabaseAdmin = getSupabaseAdmin();
@@ -202,6 +207,15 @@ export async function GET(request: NextRequest) {
         continue;
       }
 
+      const amount = Number(inv.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        summary.errors.push({
+          invoice_id: inv.id,
+          message: 'Invalid invoice amount.',
+        });
+        continue;
+      }
+
       const payUrl = `${appUrl}/pay/${inv.id}`;
       const emailPayload = buildEscalationEmail({
         tier,
@@ -209,8 +223,8 @@ export async function GET(request: NextRequest) {
         clientName: inv.client?.name || 'Valued Client',
         invoiceNumber: inv.invoice_number,
         description: inv.description,
-        amount: Number(inv.amount),
-        currency: inv.currency || 'ZAR',
+        amount,
+        currency: normalizeCurrencyCode(inv.currency),
         dueDate: inv.due_date,
         daysOverdue,
         payUrl,

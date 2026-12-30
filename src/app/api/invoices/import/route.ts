@@ -13,6 +13,11 @@ interface ImportCsvRequestBody {
   rows?: ParsedCsvRow[];
 }
 
+function normalizeCurrencyCode(raw?: string | null): string {
+  const cleaned = (raw ?? 'ZAR').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'ZAR';
+}
+
 export async function POST(request: NextRequest) {
   try {
     const authHeader = request.headers.get('authorization');
@@ -45,7 +50,18 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const validRows = (body.rows ?? []).filter((r) => r && r.valid);
+    const validRows = (body.rows ?? []).filter((r) => {
+      if (!r || !r.valid) return false;
+      const amt = Number(r.amount);
+      return (
+        Number.isFinite(amt) &&
+        amt > 0 &&
+        Boolean(r.client_email?.trim()) &&
+        Boolean(r.invoice_number?.trim()) &&
+        Boolean(r.due_date?.trim())
+      );
+    });
+
     if (validRows.length === 0) {
       return NextResponse.json(
         { ok: false, error: 'No valid CSV rows provided to import.' },
@@ -189,24 +205,25 @@ export async function POST(request: NextRequest) {
           ? 'overdue'
           : normalizedStatus;
       const amt = Number(row.amount);
+      const description = row.description?.trim() || 'Services Rendered';
 
       return {
         organization_id: organizationId,
         client_id: clientId,
         invoice_number: row.invoice_number.trim(),
-        description: row.description.trim(),
+        description,
         line_items: [
           {
-            description: row.description.trim(),
+            description,
             quantity: 1,
             unit_price: amt,
           },
         ],
         amount: Number(amt.toFixed(2)),
-        currency: (row.currency || 'ZAR').toUpperCase(),
+        currency: normalizeCurrencyCode(row.currency),
         status: effectiveStatus,
         issue_date: todayIso,
-        due_date: row.due_date,
+        due_date: row.due_date.trim(),
       };
     });
 

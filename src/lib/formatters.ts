@@ -1,17 +1,40 @@
 import type { Invoice, ReliabilityLabel } from './types';
 
-export function formatCurrency(amount: number, currency = 'ZAR'): string {
+const CURRENCY_LOCALE_MAP: Record<string, string> = {
+  ZAR: 'en-ZA',
+  USD: 'en-US',
+  EUR: 'en-IE',
+  GBP: 'en-GB',
+  CAD: 'en-CA',
+  AUD: 'en-AU',
+  NGN: 'en-NG',
+  KES: 'en-KE',
+  GHS: 'en-GH',
+  JPY: 'ja-JP',
+};
+
+const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
+
+export function formatCurrency(
+  amount: number,
+  currency = 'ZAR',
+  options?: { locale?: string; compactCode?: boolean }
+): string {
   const safeAmount = Number.isFinite(amount) ? amount : 0;
   const code = (currency || 'ZAR').toUpperCase();
+  const locale = options?.locale ?? CURRENCY_LOCALE_MAP[code] ?? 'en-US';
+  const fractionDigits = ZERO_DECIMAL_CURRENCIES.has(code) ? 0 : 2;
+
   try {
-    return new Intl.NumberFormat('en-ZA', {
+    return new Intl.NumberFormat(locale, {
       style: 'currency',
       currency: code,
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
+      currencyDisplay: options?.compactCode ? 'code' : 'symbol',
+      minimumFractionDigits: fractionDigits,
+      maximumFractionDigits: fractionDigits,
     }).format(safeAmount);
   } catch {
-    return `${code} ${safeAmount.toFixed(2)}`;
+    return `${code} ${safeAmount.toFixed(fractionDigits)}`;
   }
 }
 
@@ -34,12 +57,16 @@ export function getTodayIsoDate(): string {
   return `${year}-${month}-${day}`;
 }
 
+function toUtcDayMs(date: Date): number {
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
 export function getDaysOverdue(dueDateStr: string, referenceDate?: Date): number {
   const today = referenceDate ? new Date(referenceDate) : new Date();
-  const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate());
   const due = new Date(dueDateStr.includes('T') ? dueDateStr : `${dueDateStr}T00:00:00`);
-  const dueMidnight = new Date(due.getFullYear(), due.getMonth(), due.getDate());
-  const diffMs = todayMidnight.getTime() - dueMidnight.getTime();
+  if (Number.isNaN(due.getTime())) return 0;
+
+  const diffMs = toUtcDayMs(today) - toUtcDayMs(due);
   return Math.round(diffMs / (1000 * 60 * 60 * 24));
 }
 
@@ -63,6 +90,7 @@ export function computeClientReliability(clientInvoices: Invoice[]): Reliability
 
     if (inv.status === 'paid' && inv.paid_at) {
       const paidDate = new Date(inv.paid_at);
+      if (Number.isNaN(paidDate.getTime())) continue;
       const diffFromDue = getDaysOverdue(inv.due_date, paidDate);
       if (diffFromDue > 14) {
         severeLateCount += 1;
@@ -171,6 +199,13 @@ function splitCsvLine(line: string): string[] {
   return result;
 }
 
+function isValidIsoDate(dateStr: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const parsed = new Date(`${dateStr}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime())) return false;
+  return parsed.toISOString().slice(0, 10) === dateStr;
+}
+
 export function parseInvoicesCsv(rawCsv: string): ParsedCsvRow[] {
   const lines = rawCsv
     .split(/\r?\n/)
@@ -209,7 +244,8 @@ export function parseInvoicesCsv(rawCsv: string): ParsedCsvRow[] {
     const description = descIdx >= 0 && cols[descIdx] ? cols[descIdx] : 'Services Rendered';
     const rawAmt = amtIdx >= 0 ? cols[amtIdx]?.replace(/[^0-9.-]/g, '') ?? '0' : '0';
     const amount = Number.parseFloat(rawAmt);
-    const currency = curIdx >= 0 && cols[curIdx] ? cols[curIdx].toUpperCase() : 'ZAR';
+    const rawCurrency = curIdx >= 0 && cols[curIdx] ? cols[curIdx].trim().toUpperCase() : 'ZAR';
+    const currency = /^[A-Z]{3}$/.test(rawCurrency) ? rawCurrency : 'ZAR';
     const due_date = dueIdx >= 0 && cols[dueIdx] ? cols[dueIdx] : getTodayIsoDate();
     const rawStatus = statusIdx >= 0 ? (cols[statusIdx] ?? 'sent').toLowerCase() : 'sent';
     const status: 'draft' | 'sent' | 'overdue' =
@@ -219,7 +255,10 @@ export function parseInvoicesCsv(rawCsv: string): ParsedCsvRow[] {
     if (!client_name) errors.push('Missing client_name');
     if (!client_email || !client_email.includes('@')) errors.push('Invalid client_email');
     if (!Number.isFinite(amount) || amount <= 0) errors.push('Invalid amount');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(due_date)) errors.push('Due date must be YYYY-MM-DD');
+    if (!isValidIsoDate(due_date)) errors.push('Due date must be a valid YYYY-MM-DD');
+    if (curIdx >= 0 && cols[curIdx] && !/^[A-Z]{3}$/.test(cols[curIdx].trim().toUpperCase())) {
+      errors.push('Invalid ISO currency code');
+    }
 
     return {
       client_name,

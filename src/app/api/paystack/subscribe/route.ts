@@ -18,6 +18,9 @@ interface SubscribeRequestBody {
   checkoutRegion?: CheckoutRegion;
 }
 
+const VALID_TIERS = new Set<PlanTier>(["starter", "growth", "scale"]);
+const VALID_INTERVALS = new Set<BillingInterval>(["monthly", "annual"]);
+
 export async function POST(req: Request) {
   try {
     const secretKey = process.env.PAYSTACK_SECRET_KEY?.trim();
@@ -28,22 +31,39 @@ export async function POST(req: Request) {
       );
     }
 
-    const body = (await req.json()) as SubscribeRequestBody;
+    let body: SubscribeRequestBody;
+    try {
+      body = (await req.json()) as SubscribeRequestBody;
+    } catch {
+      return NextResponse.json(
+        { error: "Invalid JSON request body." },
+        { status: 400 }
+      );
+    }
+
     const email = body.email?.trim().toLowerCase();
     const organizationId = body.organizationId?.trim();
     const tier = body.tier;
     const interval = body.interval;
+
+    if (!email || !email.includes("@") || !organizationId) {
+      return NextResponse.json(
+        { error: "Valid email and organizationId are required." },
+        { status: 400 }
+      );
+    }
+
+    if (!tier || !VALID_TIERS.has(tier) || !interval || !VALID_INTERVALS.has(interval)) {
+      return NextResponse.json(
+        { error: "Invalid subscription plan tier or billing interval." },
+        { status: 400 }
+      );
+    }
+
     const region: CheckoutRegion =
       body.checkoutRegion === "international" || body.currency === "USD"
         ? "international"
         : "za";
-
-    if (!email || !organizationId || !tier || !interval) {
-      return NextResponse.json(
-        { error: "Invalid subscription selection." },
-        { status: 400 }
-      );
-    }
 
     const resolved = resolveCheckoutPlan(tier, interval, region);
     if (!resolved) {
@@ -64,6 +84,14 @@ export async function POST(req: Request) {
       process.env.NEXT_PUBLIC_APP_URL || "https://invoiceflow.wisorainnovations.com"
     ).replace(/\/+$/, "");
 
+    const amountMinor = Math.round(resolved.chargeAmountMajor * 100);
+    if (!Number.isFinite(amountMinor) || amountMinor <= 0) {
+      return NextResponse.json(
+        { error: "Invalid checkout amount." },
+        { status: 400 }
+      );
+    }
+
     const res = await fetch("https://api.paystack.co/transaction/initialize", {
       method: "POST",
       headers: {
@@ -72,7 +100,7 @@ export async function POST(req: Request) {
       },
       body: JSON.stringify({
         email,
-        amount: Math.round(resolved.chargeAmountMajor * 100),
+        amount: amountMinor,
         currency: resolved.chargeCurrency,
         plan: resolved.planCode,
         callback_url: `${appUrl}/dashboard?tab=billing&status=verifying`,
@@ -82,13 +110,27 @@ export async function POST(req: Request) {
           interval,
           checkout_region: region,
           display_currency:
-            body.currency ?? (region === "international" ? "USD" : "ZAR"),
+            body.currency === "USD" || body.currency === "ZAR"
+              ? body.currency
+              : region === "international"
+                ? "USD"
+                : "ZAR",
           charged_currency: resolved.chargeCurrency,
         },
       }),
     });
 
-    const data = await res.json();
+    let data: {
+      status?: boolean;
+      message?: string;
+      data?: { authorization_url?: string; reference?: string };
+    } = {};
+    try {
+      data = (await res.json()) as typeof data;
+    } catch {
+      data = {};
+    }
+
     if (!res.ok || !data?.status || !data?.data?.authorization_url) {
       console.error("[paystack/subscribe] Paystack initialize failed:", {
         status: res.status,

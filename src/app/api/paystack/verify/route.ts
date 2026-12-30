@@ -19,6 +19,8 @@ interface PaystackVerifyResponse {
   data?: {
     status?: string;
     reference?: string;
+    currency?: string;
+    amount?: number;
     subscription_code?: string;
     plan?: {
       plan_code?: string;
@@ -36,9 +38,14 @@ interface PaystackVerifyResponse {
       organization_id?: string;
       tier?: PlanTier;
       interval?: BillingInterval;
+      charged_currency?: string;
+      display_currency?: string;
     };
   };
 }
+
+const VALID_TIERS = new Set<PlanTier>(['starter', 'growth', 'scale']);
+const VALID_INTERVALS = new Set<BillingInterval>(['monthly', 'annual']);
 
 export async function POST(req: NextRequest) {
   try {
@@ -50,7 +57,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = (await req.json()) as VerifyRequestBody;
+    let body: VerifyRequestBody;
+    try {
+      body = (await req.json()) as VerifyRequestBody;
+    } catch {
+      return NextResponse.json(
+        { error: 'Invalid JSON request body.' },
+        { status: 400 }
+      );
+    }
+
     const reference = body.reference?.trim();
     const explicitOrgId = body.organizationId?.trim();
 
@@ -73,7 +89,12 @@ export async function POST(req: NextRequest) {
       }
     );
 
-    const verifyData = (await verifyRes.json()) as PaystackVerifyResponse;
+    let verifyData: PaystackVerifyResponse = {};
+    try {
+      verifyData = (await verifyRes.json()) as PaystackVerifyResponse;
+    } catch {
+      verifyData = {};
+    }
 
     if (!verifyRes.ok || !verifyData.status || !verifyData.data) {
       return NextResponse.json(
@@ -99,10 +120,15 @@ export async function POST(req: NextRequest) {
     const planCode =
       tx.plan?.plan_code?.trim() || tx.plan_object?.plan_code?.trim() || undefined;
     const matchedPlan = getPlanByCode(planCode);
+
+    const metaTier = tx.metadata?.tier;
+    const metaInterval = tx.metadata?.interval;
+
     const resolvedTier: PlanTier | undefined =
-      matchedPlan?.tier ?? tx.metadata?.tier;
+      matchedPlan?.tier ?? (metaTier && VALID_TIERS.has(metaTier) ? metaTier : undefined);
     const resolvedInterval: BillingInterval | undefined =
-      matchedPlan?.interval ?? tx.metadata?.interval;
+      matchedPlan?.interval ??
+      (metaInterval && VALID_INTERVALS.has(metaInterval) ? metaInterval : undefined);
 
     const customerCode = tx.customer?.customer_code?.trim() || undefined;
     const subscriptionCode = tx.subscription_code?.trim() || undefined;
@@ -183,6 +209,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       verified: true,
       active: Boolean(updatedOrg?.subscription_status === 'active'),
+      currency: tx.currency?.trim().toUpperCase() || null,
       organization: updatedOrg,
     });
   } catch (err) {

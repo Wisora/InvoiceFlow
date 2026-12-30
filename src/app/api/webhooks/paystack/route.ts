@@ -45,6 +45,11 @@ interface PaystackWebhookPayload {
   };
 }
 
+function normalizeCurrencyCode(raw?: string | null): string {
+  const cleaned = (raw ?? 'ZAR').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'ZAR';
+}
+
 function extractInvoiceId(payload: PaystackWebhookPayload): string | undefined {
   const direct = payload.data?.metadata?.invoice_id?.trim();
   if (direct) return direct;
@@ -181,7 +186,7 @@ async function syncOrganizationSubscription(params: {
 
 export async function POST(request: NextRequest) {
   try {
-    const secretKey = process.env.PAYSTACK_SECRET_KEY;
+    const secretKey = process.env.PAYSTACK_SECRET_KEY?.trim();
     if (!secretKey || secretKey.includes('your_paystack_secret_key')) {
       return NextResponse.json(
         { error: 'PAYSTACK_SECRET_KEY is not configured.' },
@@ -210,7 +215,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid Paystack signature.' }, { status: 401 });
     }
 
-    const payload = JSON.parse(rawBody) as PaystackWebhookPayload;
+    let payload: PaystackWebhookPayload;
+    try {
+      payload = JSON.parse(rawBody) as PaystackWebhookPayload;
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON webhook payload.' }, { status: 400 });
+    }
+
     const event = payload.event ?? 'unknown';
     const supabaseAdmin = getSupabaseAdmin();
 
@@ -295,7 +306,7 @@ export async function POST(request: NextRequest) {
     }
 
     // 3. Handle one-off client invoice payment when invoice_id or matching paystack_reference exists
-    const reference = payload.data?.reference;
+    const reference = payload.data?.reference?.trim();
     const invoiceId = extractInvoiceId(payload);
     const paidAt = payload.data?.paid_at || new Date().toISOString();
 
@@ -323,6 +334,8 @@ export async function POST(request: NextRequest) {
             amount,
             currency,
             status,
+            paid_at,
+            paystack_reference,
             client:clients(name, email),
             organization:organizations(name)
           `
@@ -338,6 +351,8 @@ export async function POST(request: NextRequest) {
             amount,
             currency,
             status,
+            paid_at,
+            paystack_reference,
             client:clients(name, email),
             organization:organizations(name)
           `
@@ -357,6 +372,19 @@ export async function POST(request: NextRequest) {
       });
     }
 
+    const expectedCurrency = normalizeCurrencyCode(existingInvoice.currency);
+    if (payload.data?.currency) {
+      const paidCurrency = normalizeCurrencyCode(payload.data.currency);
+      if (paidCurrency !== expectedCurrency) {
+        return NextResponse.json(
+          {
+            error: `Payment currency mismatch: expected ${expectedCurrency}, received ${paidCurrency}.`,
+          },
+          { status: 400 }
+        );
+      }
+    }
+
     if (typeof payload.data?.amount === 'number') {
       const expectedMinorUnits = Math.round(Number(existingInvoice.amount) * 100);
       if (payload.data.amount < expectedMinorUnits) {
@@ -365,6 +393,21 @@ export async function POST(request: NextRequest) {
           { status: 400 }
         );
       }
+    }
+
+    if (existingInvoice.status === 'paid') {
+      return NextResponse.json({
+        received: true,
+        event: 'charge.success',
+        alreadyPaid: true,
+        invoice: {
+          id: existingInvoice.id,
+          invoice_number: existingInvoice.invoice_number,
+          status: existingInvoice.status,
+          paid_at: existingInvoice.paid_at,
+        },
+        organization: updatedSubscriptionOrg,
+      });
     }
 
     const { data: updatedInvoice, error: updateError } = await supabaseAdmin
@@ -392,7 +435,6 @@ export async function POST(request: NextRequest) {
       : existingInvoice.organization;
 
     if (
-      existingInvoice.status !== 'paid' &&
       clientRecord?.email &&
       process.env.RESEND_API_KEY &&
       !process.env.RESEND_API_KEY.includes('your_resend_api_key')
@@ -404,7 +446,7 @@ export async function POST(request: NextRequest) {
         const orgName = orgRecord?.name || 'InvoiceFlow Vendor';
         const formattedTotal = formatCurrency(
           Number(existingInvoice.amount),
-          existingInvoice.currency || 'ZAR'
+          expectedCurrency
         );
 
         await resend.emails.send({

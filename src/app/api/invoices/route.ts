@@ -28,6 +28,11 @@ interface CreateInvoiceBody {
   lineItems?: LineItem[];
 }
 
+function normalizeCurrencyCode(raw?: string | null): string {
+  const cleaned = (raw ?? 'ZAR').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'ZAR';
+}
+
 export async function POST(request: NextRequest) {
   try {
     const authHeader = request.headers.get('authorization');
@@ -69,16 +74,21 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const sanitizedItems = (body.lineItems ?? []).filter(
-      (li) =>
-        li.description?.trim() &&
-        Number(li.quantity) > 0 &&
-        Number(li.unit_price) > 0
-    );
+    const sanitizedItems = (body.lineItems ?? [])
+      .filter(
+        (li) =>
+          li.description?.trim() &&
+          Number(li.quantity) > 0 &&
+          Number(li.unit_price) > 0
+      )
+      .map((li) => ({
+        description: li.description.trim(),
+        quantity: Number(li.quantity),
+        unit_price: Number(Number(li.unit_price).toFixed(2)),
+      }));
 
     const totalAmount = sanitizedItems.reduce(
-      (sum, item) =>
-        sum + (Number(item.quantity) || 0) * (Number(item.unit_price) || 0),
+      (sum, item) => sum + item.quantity * item.unit_price,
       0
     );
 
@@ -185,6 +195,27 @@ export async function POST(request: NextRequest) {
 
       createdClient = insertedClient;
       resolvedClientId = insertedClient.id;
+    } else {
+      const { data: existingClient, error: clientLookupErr } = await supabaseAdmin
+        .from('clients')
+        .select('id')
+        .eq('id', resolvedClientId)
+        .eq('organization_id', organizationId)
+        .maybeSingle();
+
+      if (clientLookupErr) {
+        return NextResponse.json(
+          { ok: false, error: clientLookupErr.message },
+          { status: 500 }
+        );
+      }
+
+      if (!existingClient) {
+        return NextResponse.json(
+          { ok: false, error: 'Selected client does not belong to this organization.' },
+          { status: 404 }
+        );
+      }
     }
 
     const requestedStatus = body.status === 'draft' ? 'draft' : 'sent';
@@ -202,7 +233,7 @@ export async function POST(request: NextRequest) {
         description,
         line_items: sanitizedItems,
         amount: Number(totalAmount.toFixed(2)),
-        currency: (body.currency || 'ZAR').toUpperCase(),
+        currency: normalizeCurrencyCode(body.currency),
         status: effectiveStatus,
         issue_date: issueDate,
         due_date: dueDate,

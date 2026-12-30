@@ -27,6 +27,11 @@ interface JoinedClient {
   email: string;
 }
 
+function normalizeCurrencyCode(raw?: string | null): string {
+  const cleaned = (raw ?? 'ZAR').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'ZAR';
+}
+
 export async function POST(request: NextRequest) {
   try {
     const authHeader = request.headers.get('authorization');
@@ -120,6 +125,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const amount = Number(invoice.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return NextResponse.json(
+        { error: 'Invoice has an invalid amount.' },
+        { status: 400 }
+      );
+    }
+
     const resendApiKey = process.env.RESEND_API_KEY?.trim();
     if (!resendApiKey || resendApiKey.includes('your_resend_api_key')) {
       return NextResponse.json(
@@ -141,6 +154,7 @@ export async function POST(request: NextRequest) {
     const tier: ReminderTier =
       (determineEscalationTier(daysOverdue) as ReminderTier | null) ?? 'manual';
     const payUrl = `${appUrl}/pay/${invoice.id}`;
+    const currency = normalizeCurrencyCode(invoice.currency);
 
     const emailContent = buildEscalationEmail({
       tier,
@@ -148,8 +162,8 @@ export async function POST(request: NextRequest) {
       clientName: client?.name || 'Valued Client',
       invoiceNumber: invoice.invoice_number,
       description: invoice.description,
-      amount: Number(invoice.amount),
-      currency: invoice.currency || 'ZAR',
+      amount,
+      currency,
       dueDate: invoice.due_date,
       daysOverdue,
       payUrl,
