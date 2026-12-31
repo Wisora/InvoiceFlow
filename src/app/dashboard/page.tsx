@@ -15,6 +15,7 @@ import {
   ExternalLink,
   FileSpreadsheet,
   Flag,
+  Globe,
   History,
   Loader2,
   LogOut,
@@ -63,9 +64,22 @@ import type {
 import CreateInvoiceModal from '@/components/CreateInvoiceModal';
 import CsvImportModal from '@/components/CsvImportModal';
 import { PricingSection } from '@/components/PricingSection';
+import {
+  PaystackSettingsCard,
+  type PaystackConnectionSummary,
+} from '@/components/settings/PaystackSettingsCard';
 
-type WorkspaceTab = 'invoices' | 'clients' | 'logs' | 'billing';
+type WorkspaceTab = 'invoices' | 'clients' | 'logs' | 'payments' | 'billing';
 type InvoiceFilter = 'all' | 'overdue' | 'sent' | 'draft' | 'paid' | 'disputed';
+
+const SUPPORTED_CLIENT_LOCALES = [
+  { code: 'en', label: 'English (EN)' },
+  { code: 'af', label: 'Afrikaans (AF)' },
+  { code: 'fr', label: 'French (FR)' },
+  { code: 'de', label: 'German (DE)' },
+  { code: 'es', label: 'Spanish (ES)' },
+  { code: 'pt', label: 'Portuguese (PT)' },
+] as const;
 
 interface ToastState {
   id: number;
@@ -79,6 +93,17 @@ type OrganizationWithBilling = Organization & {
   billing_interval?: BillingInterval | null;
   paystack_customer_code?: string | null;
   paystack_subscription_code?: string | null;
+};
+
+type ClientWithLocale = Client & {
+  preferred_locale?: string | null;
+};
+
+type ReminderLogWithDigest = ReminderLog & {
+  channel?: string | null;
+  currency?: string | null;
+  digest_key?: string | null;
+  digest_invoice_count?: number | null;
 };
 
 function addToCurrencyMap(
@@ -121,6 +146,46 @@ function formatTotalsByCurrency(
   };
 }
 
+function resolveInvoiceRailBadge(
+  currency: string | null | undefined,
+  connections: PaystackConnectionSummary[],
+  fallbackCurrency: string
+): {
+  label: string;
+  tone: 'ready' | 'fallback' | 'missing';
+  detail: string;
+} {
+  const code = (currency || fallbackCurrency || 'ZAR').toUpperCase();
+  const activePaystack = connections.find(
+    (c) =>
+      c.provider === 'paystack' &&
+      c.status === 'active' &&
+      (c.supported_currencies ?? []).map((x) => x.toUpperCase()).includes(code)
+  );
+
+  if (activePaystack) {
+    return {
+      label: `Paystack (${activePaystack.mode})`,
+      tone: 'ready',
+      detail: `Active Paystack ${activePaystack.mode} rail supports ${code}`,
+    };
+  }
+
+  if (code === 'EUR' || code === 'USD' || code === 'GBP') {
+    return {
+      label: 'Stripe / Intl',
+      tone: 'fallback',
+      detail: `No active Paystack connection for ${code}; verify Stripe Connect or manual link`,
+    };
+  }
+
+  return {
+    label: 'Unrouted',
+    tone: 'missing',
+    detail: `No active payment rail configured for ${code}`,
+  };
+}
+
 function DashboardContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -128,13 +193,18 @@ function DashboardContent() {
   const [loading, setLoading] = useState(true);
   const [refreshingStatus, setRefreshingStatus] = useState(false);
   const [userEmail, setUserEmail] = useState<string>('');
-  const [organization, setOrganization] = useState<OrganizationWithBilling | null>(null);
-  const [clients, setClients] = useState<Client[]>([]);
+  const [organization, setOrganization] =
+    useState<OrganizationWithBilling | null>(null);
+  const [clients, setClients] = useState<ClientWithLocale[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
-  const [reminderLogs, setReminderLogs] = useState<ReminderLog[]>([]);
+  const [reminderLogs, setReminderLogs] = useState<ReminderLogWithDigest[]>([]);
+  const [paymentConnections, setPaymentConnections] = useState<
+    PaystackConnectionSummary[]
+  >([]);
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('invoices');
   const [statusFilter, setStatusFilter] = useState<InvoiceFilter>('all');
+  const [currencyFilter, setCurrencyFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Tracks checkout verification & active confirmation banner states
@@ -154,6 +224,7 @@ function DashboardContent() {
   const [newClientCompany, setNewClientCompany] = useState('');
   const [newClientEmail, setNewClientEmail] = useState('');
   const [newClientPhone, setNewClientPhone] = useState('');
+  const [newClientLocale, setNewClientLocale] = useState<string>('en');
   const [savingClient, setSavingClient] = useState(false);
 
   // Per-row action loading states
@@ -175,104 +246,118 @@ function DashboardContent() {
     }, 5000);
   }, []);
 
-  const loadWorkspaceData = useCallback(async (): Promise<OrganizationWithBilling | null> => {
-    if (!isSupabaseConfigured) {
-      setLoadError(
-        'Supabase environment variables are not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY to connect your workspace.'
-      );
-      setLoading(false);
-      return null;
-    }
-
-    setLoadError(null);
-
-    try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const user = sessionData.session?.user;
-      if (!user) {
-        router.replace('/login');
+  const loadWorkspaceData =
+    useCallback(async (): Promise<OrganizationWithBilling | null> => {
+      if (!isSupabaseConfigured) {
+        setLoadError(
+          'Supabase environment variables are not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY to connect your workspace.'
+        );
+        setLoading(false);
         return null;
       }
 
-      setUserEmail(user.email ?? '');
+      setLoadError(null);
 
-      // 1. Resolve or provision Organization
-      let { data: org, error: orgErr } = await supabase
-        .from('organizations')
-        .select('*')
-        .eq('owner_id', user.id)
-        .limit(1)
-        .maybeSingle();
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const user = sessionData.session?.user;
+        if (!user) {
+          router.replace('/login');
+          return null;
+        }
 
-      if (orgErr) throw orgErr;
+        setUserEmail(user.email ?? '');
 
-      if (!org) {
-        const metaName =
-          (user.user_metadata?.organization_name as string | undefined) ||
-          `${(user.email || 'Acme').split('@')[0]} Holdings`;
-        const { data: createdOrg, error: createOrgErr } = await supabase
+        let { data: org, error: orgErr } = await supabase
           .from('organizations')
-          .insert({
-            owner_id: user.id,
-            name: metaName,
-            contact_email: user.email ?? null,
-            default_currency: 'ZAR',
-          })
           .select('*')
-          .single();
+          .eq('owner_id', user.id)
+          .limit(1)
+          .maybeSingle();
 
-        if (createOrgErr) throw createOrgErr;
-        org = createdOrg;
+        if (orgErr) throw orgErr;
+
+        if (!org) {
+          const metaName =
+            (user.user_metadata?.organization_name as string | undefined) ||
+            `${(user.email || 'Acme').split('@')[0]} Holdings`;
+          const { data: createdOrg, error: createOrgErr } = await supabase
+            .from('organizations')
+            .insert({
+              owner_id: user.id,
+              name: metaName,
+              contact_email: user.email ?? null,
+              default_currency: 'ZAR',
+            })
+            .select('*')
+            .single();
+
+          if (createOrgErr) throw createOrgErr;
+          org = createdOrg;
+        }
+
+        const typedOrg = org as OrganizationWithBilling;
+        setOrganization(typedOrg);
+        setClearedAt(getReminderLogClearedAt(typedOrg.id));
+
+        const [clientsRes, invoicesRes, logsRes, connsRes] = await Promise.all([
+          supabase
+            .from('clients')
+            .select('*')
+            .eq('organization_id', typedOrg.id)
+            .order('created_at', { ascending: false }),
+          supabase
+            .from('invoices')
+            .select('*, client:clients(*)')
+            .eq('organization_id', typedOrg.id)
+            .order('due_date', { ascending: true }),
+          supabase
+            .from('reminder_logs')
+            .select('*, invoice:invoices(invoice_number)')
+            .eq('organization_id', typedOrg.id)
+            .order('sent_at', { ascending: false })
+            .limit(100),
+          supabase
+            .from('organization_payment_connections')
+            .select(
+              'id, organization_id, provider, mode, status, public_key, secret_vault_id, webhook_secret_vault_id, charges_enabled, payouts_enabled, supported_currencies, is_default, updated_at'
+            )
+            .eq('organization_id', typedOrg.id),
+        ]);
+
+        if (clientsRes.error) throw clientsRes.error;
+        if (invoicesRes.error) throw invoicesRes.error;
+        if (logsRes.error) throw logsRes.error;
+
+        setClients((clientsRes.data ?? []) as ClientWithLocale[]);
+        setInvoices((invoicesRes.data ?? []) as Invoice[]);
+        setReminderLogs((logsRes.data ?? []) as ReminderLogWithDigest[]);
+        setPaymentConnections(
+          connsRes.error
+            ? []
+            : ((connsRes.data ?? []) as PaystackConnectionSummary[])
+        );
+
+        return typedOrg;
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Failed to load dashboard data.';
+        setLoadError(msg);
+        return null;
+      } finally {
+        setLoading(false);
       }
-
-      const typedOrg = org as OrganizationWithBilling;
-      setOrganization(typedOrg);
-      setClearedAt(getReminderLogClearedAt(typedOrg.id));
-
-      // 2. Fetch clients, invoices, and reminder_logs in parallel
-      const [clientsRes, invoicesRes, logsRes] = await Promise.all([
-        supabase
-          .from('clients')
-          .select('*')
-          .eq('organization_id', typedOrg.id)
-          .order('created_at', { ascending: false }),
-        supabase
-          .from('invoices')
-          .select('*, client:clients(*)')
-          .eq('organization_id', typedOrg.id)
-          .order('due_date', { ascending: true }),
-        supabase
-          .from('reminder_logs')
-          .select('*, invoice:invoices(invoice_number)')
-          .eq('organization_id', typedOrg.id)
-          .order('sent_at', { ascending: false })
-          .limit(100),
-      ]);
-
-      if (clientsRes.error) throw clientsRes.error;
-      if (invoicesRes.error) throw invoicesRes.error;
-      if (logsRes.error) throw logsRes.error;
-
-      setClients((clientsRes.data ?? []) as Client[]);
-      setInvoices((invoicesRes.data ?? []) as Invoice[]);
-      setReminderLogs((logsRes.data ?? []) as ReminderLog[]);
-
-      return typedOrg;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to load dashboard data.';
-      setLoadError(msg);
-      return null;
-    } finally {
-      setLoading(false);
-    }
-  }, [router]);
+    }, [router]);
 
   const clearBillingQueryParams = useCallback(() => {
     router.replace('/dashboard?tab=billing', { scroll: false });
   }, [router]);
 
   const verifyCheckoutReference = useCallback(
-    async (reference?: string | null, orgId?: string | null): Promise<boolean> => {
+    async (
+      reference?: string | null,
+      orgId?: string | null
+    ): Promise<boolean> => {
       const trimmedRef = reference?.trim();
       if (!trimmedRef) return false;
 
@@ -293,7 +378,10 @@ function DashboardContent() {
         });
 
         if (!res.ok) return false;
-        const data = (await res.json()) as { active?: boolean; verified?: boolean };
+        const data = (await res.json()) as {
+          active?: boolean;
+          verified?: boolean;
+        };
         return Boolean(data.active || data.verified);
       } catch {
         return false;
@@ -329,15 +417,20 @@ function DashboardContent() {
     loadWorkspaceData();
   }, [loadWorkspaceData]);
 
-  // Handle Paystack callback query params (?tab=billing or ?status=verifying&reference=...)
   useEffect(() => {
     const tabParam = searchParams.get('tab');
     const statusParam = searchParams.get('status');
     const refParam =
       searchParams.get('reference') || searchParams.get('trxref') || null;
 
-    if (tabParam === 'billing') {
-      setActiveTab('billing');
+    if (
+      tabParam === 'billing' ||
+      tabParam === 'payments' ||
+      tabParam === 'clients' ||
+      tabParam === 'logs' ||
+      tabParam === 'invoices'
+    ) {
+      setActiveTab(tabParam);
     }
 
     if (statusParam === 'verifying') {
@@ -356,9 +449,13 @@ function DashboardContent() {
         }
       })();
     }
-  }, [searchParams, verifyCheckoutReference, loadWorkspaceData, clearBillingQueryParams]);
+  }, [
+    searchParams,
+    verifyCheckoutReference,
+    loadWorkspaceData,
+    clearBillingQueryParams,
+  ]);
 
-  // Brief automatic poll (up to 5 checks every 2s) while verifying checkout return
   useEffect(() => {
     if (!verifyingCheckout) return;
 
@@ -397,7 +494,6 @@ function DashboardContent() {
     clearBillingQueryParams,
   ]);
 
-  // Resolve current plan definition & feature limits
   const activePlan = useMemo(() => {
     const tier = organization?.plan_tier;
     if (!tier) return null;
@@ -412,7 +508,6 @@ function DashboardContent() {
     );
   }, [organization?.plan_tier, organization?.billing_interval]);
 
-  // Dynamically compute each client's reliability label from historical invoice payment dates
   const clientReliabilityMap = useMemo(() => {
     const grouped = new Map<string, Invoice[]>();
     for (const inv of invoices) {
@@ -426,13 +521,38 @@ function DashboardContent() {
       const history = grouped.get(c.id) ?? [];
       labels.set(
         c.id,
-        history.length > 0 ? computeClientReliability(history) : c.reliability_label
+        history.length > 0
+          ? computeClientReliability(history)
+          : c.reliability_label
       );
     }
     return labels;
   }, [clients, invoices]);
 
-  // Compute KPI metrics grouped by currency to avoid mixing ZAR/USD/EUR sums
+  const availableCurrencies = useMemo(() => {
+    const set = new Set<string>([baseCurrency.toUpperCase()]);
+    for (const inv of invoices) {
+      if (inv.currency) set.add(inv.currency.toUpperCase());
+    }
+    return Array.from(set).sort();
+  }, [invoices, baseCurrency]);
+
+  const activeRailSummary = useMemo(() => {
+    const activePaystack = paymentConnections.filter(
+      (c) => c.provider === 'paystack' && c.status === 'active'
+    );
+    const coveredCurrencies = new Set<string>();
+    for (const conn of activePaystack) {
+      for (const cur of conn.supported_currencies ?? []) {
+        coveredCurrencies.add(cur.toUpperCase());
+      }
+    }
+    return {
+      activeCount: activePaystack.length,
+      coveredCurrencies: Array.from(coveredCurrencies),
+    };
+  }, [paymentConnections]);
+
   const kpis = useMemo(() => {
     const now = new Date();
     const currentMonth = now.getMonth();
@@ -532,6 +652,11 @@ function DashboardContent() {
       const hasDispute = Boolean(
         inv.dispute_note && inv.dispute_note.trim().length > 0
       );
+      const invCurrency = (inv.currency || baseCurrency).toUpperCase();
+
+      if (currencyFilter !== 'ALL' && invCurrency !== currencyFilter) {
+        return false;
+      }
 
       if (statusFilter === 'disputed' && !hasDispute) return false;
       if (
@@ -546,6 +671,7 @@ function DashboardContent() {
       const hay = [
         inv.invoice_number,
         inv.description,
+        invCurrency,
         inv.client?.name ?? '',
         inv.client?.company ?? '',
         inv.client?.email ?? '',
@@ -554,7 +680,7 @@ function DashboardContent() {
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [invoices, searchQuery, statusFilter]);
+  }, [invoices, searchQuery, statusFilter, currencyFilter, baseCurrency]);
 
   const visibleReminderLogs = useMemo(() => {
     if (showClearedLogs || !clearedAt) return reminderLogs;
@@ -628,13 +754,20 @@ function DashboardContent() {
         return;
       }
 
+      const clientLocale =
+        (invoice.client as ClientWithLocale | undefined)?.preferred_locale ||
+        'en';
+
       const res = await fetch('/api/invoices/remind', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ invoiceId: invoice.id }),
+        body: JSON.stringify({
+          invoiceId: invoice.id,
+          locale: clientLocale,
+        }),
       });
 
       const payload = (await res.json()) as {
@@ -651,7 +784,7 @@ function DashboardContent() {
 
       pushToast(
         'success',
-        `Reminder email dispatched to ${invoice.client?.email ?? 'client'} for ${invoice.invoice_number}.`
+        `Reminder email (${clientLocale.toUpperCase()}) dispatched to ${invoice.client?.email ?? 'client'} for ${invoice.invoice_number}.`
       );
       await loadWorkspaceData();
     } catch (err) {
@@ -753,6 +886,7 @@ function DashboardContent() {
         company: newClientCompany.trim() || null,
         email: newClientEmail.trim(),
         phone: newClientPhone.trim() || null,
+        preferred_locale: newClientLocale,
         reliability_label: 'On-Time',
       });
 
@@ -762,6 +896,7 @@ function DashboardContent() {
       setNewClientCompany('');
       setNewClientEmail('');
       setNewClientPhone('');
+      setNewClientLocale('en');
       setShowAddClientForm(false);
       pushToast('success', 'Client added to directory.');
       await loadWorkspaceData();
@@ -772,6 +907,29 @@ function DashboardContent() {
       );
     } finally {
       setSavingClient(false);
+    }
+  }
+
+  async function handleUpdateClientLocale(clientId: string, locale: string) {
+    try {
+      const { error } = await supabase
+        .from('clients')
+        .update({ preferred_locale: locale })
+        .eq('id', clientId);
+
+      if (error) throw error;
+
+      setClients((prev) =>
+        prev.map((c) =>
+          c.id === clientId ? { ...c, preferred_locale: locale } : c
+        )
+      );
+      pushToast('success', `Client language set to ${locale.toUpperCase()}.`);
+    } catch (err) {
+      pushToast(
+        'error',
+        err instanceof Error ? err.message : 'Failed to update client language.'
+      );
     }
   }
 
@@ -791,7 +949,6 @@ function DashboardContent() {
 
   return (
     <div className="min-h-screen">
-      {/* Top Bar Contract: Brand wordmark — Concise nav links — 1 Primary action */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/85 backdrop-blur-xl">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-6 py-3.5">
           <Link
@@ -835,6 +992,23 @@ function DashboardContent() {
               }`}
             >
               Reminder Log
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('payments')}
+              className={`inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'payments'
+                  ? 'text-slate-50 underline decoration-emerald-400 decoration-2 underline-offset-8'
+                  : 'text-slate-400 hover:text-slate-100'
+              }`}
+            >
+              <span>Payments</span>
+              {activeRailSummary.coveredCurrencies.length > 0 && (
+                <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+                  {activeRailSummary.coveredCurrencies.length} rail
+                  {activeRailSummary.coveredCurrencies.length === 1 ? '' : 's'}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -882,7 +1056,6 @@ function DashboardContent() {
       </header>
 
       <main className="mx-auto max-w-7xl space-y-6 px-6 py-8">
-        {/* Toast feedback */}
         {toast && (
           <div
             role="status"
@@ -910,7 +1083,6 @@ function DashboardContent() {
           </div>
         )}
 
-        {/* Subscription Confirmation / Verifying / Past-Due Banner */}
         {verifyingCheckout && !isSubscriptionActive && (
           <div
             role="status"
@@ -923,7 +1095,8 @@ function DashboardContent() {
                   Confirming your Paystack subscription...
                 </p>
                 <p className="mt-0.5 text-amber-200/85">
-                  Checkout completed—verifying payment and syncing your workspace plan in Supabase.
+                  Checkout completed—verifying payment and syncing your workspace
+                  plan in Supabase.
                 </p>
               </div>
             </div>
@@ -958,7 +1131,8 @@ function DashboardContent() {
                     : ''}
                 </p>
                 <p className="mt-0.5 text-emerald-200/85">
-                  Your workspace plan is confirmed and active. Automated chasing and plan limits are enabled.
+                  Your workspace plan is confirmed and active. Automated chasing
+                  and plan limits are enabled.
                 </p>
               </div>
             </div>
@@ -984,7 +1158,8 @@ function DashboardContent() {
                   Subscription renewal payment past due
                 </p>
                 <p className="mt-0.5 text-rose-200/85">
-                  Your latest Paystack renewal failed. Review your subscription in Billing &amp; Plans to keep uninterrupted access.
+                  Your latest Paystack renewal failed. Review your subscription in
+                  Billing &amp; Plans to keep uninterrupted access.
                 </p>
               </div>
             </div>
@@ -1021,6 +1196,18 @@ function DashboardContent() {
                     : 'Select Plan'}
                 </span>
               </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('payments')}
+                className="inline-flex items-center gap-1 rounded-full border border-slate-800 bg-slate-900/80 px-2.5 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-sky-500/50 hover:text-sky-300"
+              >
+                <Globe className="h-3 w-3 text-sky-400" />
+                <span>
+                  {activeRailSummary.coveredCurrencies.length > 0
+                    ? `Rails: ${activeRailSummary.coveredCurrencies.join(', ')}`
+                    : 'Configure Rails'}
+                </span>
+              </button>
               {activePlan?.limits.maxActiveInvoices != null && (
                 <span className="rounded-full border border-slate-800/90 bg-slate-950/60 px-2.5 py-0.5 text-[11px] text-slate-400 tabular-nums">
                   {kpis.activeInvoiceCount} / {activePlan.limits.maxActiveInvoices}{' '}
@@ -1033,7 +1220,7 @@ function DashboardContent() {
               <span aria-hidden="true">·</span>
               <span>Default currency {baseCurrency}</span>
               <span aria-hidden="true">·</span>
-              <span>Paystack &amp; Resend automated chasing</span>
+              <span>Multi-rail &amp; Resend automated chasing</span>
             </div>
           </div>
 
@@ -1064,23 +1251,29 @@ function DashboardContent() {
         </div>
 
         {/* Mobile Tab Switcher */}
-        <div className="grid grid-cols-4 gap-1 rounded-xl border border-slate-800/80 bg-slate-900/60 p-1 md:hidden">
-          {(['invoices', 'clients', 'logs', 'billing'] as WorkspaceTab[]).map(
-            (tab) => (
-              <button
-                key={tab}
-                type="button"
-                onClick={() => setActiveTab(tab)}
-                className={`rounded-lg py-2 text-xs font-semibold capitalize transition-colors ${
-                  activeTab === tab
-                    ? 'bg-slate-800 text-slate-50'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {tab === 'logs' ? 'Logs' : tab === 'billing' ? 'Plans' : tab}
-              </button>
-            )
-          )}
+        <div className="grid grid-cols-5 gap-1 rounded-xl border border-slate-800/80 bg-slate-900/60 p-1 md:hidden">
+          {(
+            [
+              { key: 'invoices', label: 'Invoices' },
+              { key: 'clients', label: 'Clients' },
+              { key: 'logs', label: 'Logs' },
+              { key: 'payments', label: 'Rails' },
+              { key: 'billing', label: 'Plans' },
+            ] as Array<{ key: WorkspaceTab; label: string }>
+          ).map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => setActiveTab(tab.key)}
+              className={`rounded-lg py-2 text-xs font-semibold transition-colors ${
+                activeTab === tab.key
+                  ? 'bg-slate-800 text-slate-50'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
 
         {loadError && (
@@ -1098,7 +1291,7 @@ function DashboardContent() {
         )}
 
         {/* 4 KPI Summary Cards */}
-        {activeTab !== 'billing' && (
+        {activeTab !== 'billing' && activeTab !== 'payments' && (
           <section
             aria-label="Receivables Summary"
             className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
@@ -1182,30 +1375,46 @@ function DashboardContent() {
         {activeTab === 'invoices' && (
           <section className="glass-panel overflow-hidden rounded-2xl">
             <div className="flex flex-col justify-between gap-4 border-b border-slate-800/80 px-5 py-4 lg:flex-row lg:items-center">
-              <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-800/90 bg-slate-950/60 p-1">
-                {(
-                  [
-                    { key: 'all', label: 'All' },
-                    { key: 'overdue', label: 'Overdue' },
-                    { key: 'sent', label: 'Sent' },
-                    { key: 'draft', label: 'Draft' },
-                    { key: 'paid', label: 'Paid' },
-                    { key: 'disputed', label: 'Disputed' },
-                  ] as Array<{ key: InvoiceFilter; label: string }>
-                ).map((tab) => (
-                  <button
-                    key={tab.key}
-                    type="button"
-                    onClick={() => setStatusFilter(tab.key)}
-                    className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                      statusFilter === tab.key
-                        ? 'bg-slate-800 text-slate-50 shadow-sm'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-800/90 bg-slate-950/60 p-1">
+                  {(
+                    [
+                      { key: 'all', label: 'All' },
+                      { key: 'overdue', label: 'Overdue' },
+                      { key: 'sent', label: 'Sent' },
+                      { key: 'draft', label: 'Draft' },
+                      { key: 'paid', label: 'Paid' },
+                      { key: 'disputed', label: 'Disputed' },
+                    ] as Array<{ key: InvoiceFilter; label: string }>
+                  ).map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setStatusFilter(tab.key)}
+                      className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        statusFilter === tab.key
+                          ? 'bg-slate-800 text-slate-50 shadow-sm'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                <select
+                  aria-label="Filter by currency"
+                  value={currencyFilter}
+                  onChange={(e) => setCurrencyFilter(e.target.value)}
+                  className="rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs font-medium text-slate-200 focus:border-emerald-500/60 focus:outline-none"
+                >
+                  <option value="ALL">All currencies</option>
+                  {availableCurrencies.map((code) => (
+                    <option key={code} value={code}>
+                      {code}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div className="relative w-full lg:w-72">
@@ -1214,7 +1423,7 @@ function DashboardContent() {
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search invoice # or client..."
+                  placeholder="Search invoice #, currency, or client..."
                   className="w-full rounded-xl border border-slate-800 bg-slate-950/70 py-2 pl-9 pr-3 text-xs text-slate-100 placeholder:text-slate-600 focus:border-emerald-500/60 focus:outline-none"
                 />
               </div>
@@ -1240,44 +1449,29 @@ function DashboardContent() {
                 <p className="mt-1 max-w-sm text-xs text-slate-400">
                   {invoices.length === 0
                     ? 'Create your first invoice or import a CSV ledger to activate automated Paystack & email chasing.'
-                    : 'Clear your search query or switch status filters to see other receivables.'}
+                    : 'Clear your search query or switch status/currency filters to see other receivables.'}
                 </p>
-                {invoices.length === 0 && (
-                  <div className="mt-5 flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={handleOpenCreateInvoice}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>Create First Invoice</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleOpenCsvImport}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800/60"
-                    >
-                      <FileSpreadsheet className="h-3.5 w-3.5" />
-                      <span>Import CSV</span>
-                    </button>
-                  </div>
-                )}
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[960px] text-left text-xs">
+                <table className="w-full min-w-[1040px] text-left text-xs">
                   <thead className="border-b border-slate-800/80 bg-slate-950/50 text-slate-400">
                     <tr>
                       <th className="px-5 py-3 font-medium">Invoice</th>
                       <th className="px-5 py-3 font-medium">
-                        Client &amp; Reliability
+                        Client &amp; Locale
                       </th>
                       <th className="px-5 py-3 font-medium">Due Date</th>
-                      <th className="px-5 py-3 text-right font-medium">Amount</th>
+                      <th className="px-5 py-3 text-right font-medium">
+                        Amount
+                      </th>
+                      <th className="px-5 py-3 font-medium">Rail</th>
                       <th className="px-5 py-3 font-medium">
                         Status &amp; Flags
                       </th>
-                      <th className="px-5 py-3 text-right font-medium">Actions</th>
+                      <th className="px-5 py-3 text-right font-medium">
+                        Actions
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
@@ -1292,6 +1486,15 @@ function DashboardContent() {
                         clientReliabilityMap.get(inv.client_id) ??
                         inv.client?.reliability_label ??
                         'On-Time';
+                      const locale = (
+                        (inv.client as ClientWithLocale | undefined)
+                          ?.preferred_locale || 'en'
+                      ).toUpperCase();
+                      const railBadge = resolveInvoiceRailBadge(
+                        inv.currency,
+                        paymentConnections,
+                        baseCurrency
+                      );
                       const hasDispute = Boolean(
                         inv.dispute_note && inv.dispute_note.trim().length > 0
                       );
@@ -1347,6 +1550,9 @@ function DashboardContent() {
                               >
                                 {reliability}
                               </span>
+                              <span className="inline-flex items-center rounded-full bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                                {locale}
+                              </span>
                             </div>
                           </td>
 
@@ -1368,6 +1574,23 @@ function DashboardContent() {
 
                           <td className="px-5 py-3.5 text-right align-top font-mono font-semibold tabular-nums text-slate-100">
                             {formatCurrency(Number(inv.amount), inv.currency)}
+                          </td>
+
+                          <td className="px-5 py-3.5 align-top">
+                            <button
+                              type="button"
+                              onClick={() => setActiveTab('payments')}
+                              title={railBadge.detail}
+                              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                railBadge.tone === 'ready'
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : railBadge.tone === 'fallback'
+                                  ? 'bg-sky-500/15 text-sky-300'
+                                  : 'bg-amber-500/15 text-amber-300'
+                              }`}
+                            >
+                              {railBadge.label}
+                            </button>
                           </td>
 
                           <td className="px-5 py-3.5 align-top">
@@ -1419,7 +1642,7 @@ function DashboardContent() {
                                   type="button"
                                   onClick={() => handleSendManualReminder(inv)}
                                   disabled={remindingId === inv.id}
-                                  title="Send reminder email"
+                                  title={`Send reminder email (${locale})`}
                                   className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-slate-700 hover:bg-slate-800 disabled:opacity-50"
                                 >
                                   {remindingId === inv.id ? (
@@ -1516,7 +1739,7 @@ function DashboardContent() {
             {showAddClientForm && (
               <form
                 onSubmit={handleAddClient}
-                className="grid grid-cols-1 gap-3 border-b border-slate-800/80 bg-slate-950/50 px-5 py-4 sm:grid-cols-2 lg:grid-cols-5"
+                className="grid grid-cols-1 gap-3 border-b border-slate-800/80 bg-slate-950/50 px-5 py-4 sm:grid-cols-2 lg:grid-cols-6"
               >
                 <input
                   type="text"
@@ -1548,6 +1771,18 @@ function DashboardContent() {
                   placeholder="Phone (e.g. +27...)"
                   className="rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500/60 focus:outline-none"
                 />
+                <select
+                  aria-label="Client preferred language"
+                  value={newClientLocale}
+                  onChange={(e) => setNewClientLocale(e.target.value)}
+                  className="rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500/60 focus:outline-none"
+                >
+                  {SUPPORTED_CLIENT_LOCALES.map((loc) => (
+                    <option key={loc.code} value={loc.code}>
+                      {loc.label}
+                    </option>
+                  ))}
+                </select>
                 <button
                   type="submit"
                   disabled={savingClient}
@@ -1568,11 +1803,12 @@ function DashboardContent() {
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[720px] text-left text-xs">
+                <table className="w-full min-w-[820px] text-left text-xs">
                   <thead className="border-b border-slate-800/80 bg-slate-950/50 text-slate-400">
                     <tr>
                       <th className="px-5 py-3 font-medium">Client</th>
                       <th className="px-5 py-3 font-medium">Contact</th>
+                      <th className="px-5 py-3 font-medium">Language</th>
                       <th className="px-5 py-3 font-medium">Reliability</th>
                       <th className="px-5 py-3 text-right font-medium">
                         Open Balance
@@ -1626,6 +1862,25 @@ function DashboardContent() {
                                 {client.phone}
                               </div>
                             )}
+                          </td>
+                          <td className="px-5 py-3.5">
+                            <select
+                              aria-label={`Language for ${client.name}`}
+                              value={client.preferred_locale || 'en'}
+                              onChange={(e) =>
+                                handleUpdateClientLocale(
+                                  client.id,
+                                  e.target.value
+                                )
+                              }
+                              className="rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 focus:border-emerald-500/60 focus:outline-none"
+                            >
+                              {SUPPORTED_CLIENT_LOCALES.map((loc) => (
+                                <option key={loc.code} value={loc.code}>
+                                  {loc.label}
+                                </option>
+                              ))}
+                            </select>
                           </td>
                           <td className="px-5 py-3.5">
                             <span
@@ -1718,13 +1973,14 @@ function DashboardContent() {
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[920px] text-left text-xs">
+                <table className="w-full min-w-[1000px] text-left text-xs">
                   <thead className="border-b border-slate-800/80 bg-slate-950/50 text-slate-400">
                     <tr>
                       <th className="px-5 py-3 font-medium">Sent At</th>
                       <th className="px-5 py-3 font-medium">Invoice</th>
+                      <th className="px-5 py-3 font-medium">Currency</th>
+                      <th className="px-5 py-3 font-medium">Digest</th>
                       <th className="px-5 py-3 font-medium">Recipient</th>
-                      <th className="px-5 py-3 font-medium">Escalation Tier</th>
                       <th className="px-5 py-3 font-medium">Subject</th>
                       <th className="px-5 py-3 font-medium">Status</th>
                     </tr>
@@ -1738,11 +1994,16 @@ function DashboardContent() {
                         <td className="px-5 py-3.5 font-mono font-medium text-slate-100">
                           {log.invoice?.invoice_number ?? log.invoice_id}
                         </td>
-                        <td className="px-5 py-3.5 text-slate-300">
-                          {log.recipient || '—'}
+                        <td className="px-5 py-3.5 font-mono text-[11px] text-slate-300">
+                          {log.currency || baseCurrency}
                         </td>
                         <td className="px-5 py-3.5 font-mono text-[11px] text-slate-300">
-                          {log.template_tier || '—'}
+                          {log.digest_key
+                            ? `Digest (${log.digest_invoice_count ?? 1})`
+                            : 'Single'}
+                        </td>
+                        <td className="px-5 py-3.5 text-slate-300">
+                          {log.recipient || '—'}
                         </td>
                         <td className="px-5 py-3.5 max-w-[260px] truncate text-slate-300">
                           {log.subject || '—'}
@@ -1772,7 +2033,30 @@ function DashboardContent() {
           </section>
         )}
 
-        {/* TAB 4: BILLING & PLANS */}
+        {/* TAB 4: PAYMENTS & VAULT RAILS */}
+        {activeTab === 'payments' && organization && (
+          <section className="space-y-4">
+            <div className="rounded-2xl bg-slate-50 p-1">
+              <PaystackSettingsCard
+                organizationId={organization.id}
+                organizationName={organization.name}
+                initialConnection={
+                  paymentConnections.find(
+                    (c) => c.provider === 'paystack' && c.mode === 'live'
+                  ) ??
+                  paymentConnections.find((c) => c.provider === 'paystack') ??
+                  null
+                }
+                onSaved={async () => {
+                  pushToast('success', 'Paystack Vault settings updated.');
+                  await loadWorkspaceData();
+                }}
+              />
+            </div>
+          </section>
+        )}
+
+        {/* TAB 5: BILLING & PLANS */}
         {activeTab === 'billing' && (
           <section className="glass-panel overflow-hidden rounded-2xl p-6 space-y-6">
             <div className="flex flex-col justify-between gap-3 border-b border-slate-800/80 pb-4 sm:flex-row sm:items-center">
