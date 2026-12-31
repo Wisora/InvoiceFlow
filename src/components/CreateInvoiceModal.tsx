@@ -15,6 +15,10 @@ interface CreateInvoiceModalProps {
   onCreated: (payload: { client?: Client; invoice: Invoice }) => void;
 }
 
+interface LineItemRow extends LineItem {
+  _rowId: string;
+}
+
 const CURRENCY_OPTIONS: Array<{ code: string; label: string }> = [
   { code: 'ZAR', label: 'ZAR (R)' },
   { code: 'USD', label: 'USD ($)' },
@@ -33,6 +37,34 @@ function normalizeCurrencyCode(raw?: string | null): string {
   return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'ZAR';
 }
 
+function createInvoiceNumber(): string {
+  return `INV-${new Date().getFullYear()}-${String(
+    Math.floor(1000 + Math.random() * 9000)
+  )}`;
+}
+
+function getDefaultDueDate(): string {
+  const d = new Date();
+  d.setDate(d.getDate() + 14);
+  return d.toISOString().slice(0, 10);
+}
+
+function createLineItemRow(
+  description = '',
+  quantity = 1,
+  unit_price = 0
+): LineItemRow {
+  return {
+    _rowId:
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    description,
+    quantity,
+    unit_price,
+  };
+}
+
 export default function CreateInvoiceModal({
   open,
   organizationId,
@@ -44,7 +76,9 @@ export default function CreateInvoiceModal({
   const [clientMode, setClientMode] = useState<'existing' | 'new'>(
     clients.length > 0 ? 'existing' : 'new'
   );
-  const [selectedClientId, setSelectedClientId] = useState<string>(clients[0]?.id ?? '');
+  const [selectedClientId, setSelectedClientId] = useState<string>(
+    clients[0]?.id ?? ''
+  );
 
   // New client fields
   const [clientName, setClientName] = useState('');
@@ -53,26 +87,23 @@ export default function CreateInvoiceModal({
   const [clientPhone, setClientPhone] = useState('');
 
   // Invoice fields
-  const [invoiceNumber, setInvoiceNumber] = useState(
-    `INV-${new Date().getFullYear()}-${String(Math.floor(1000 + Math.random() * 9000))}`
+  const [invoiceNumber, setInvoiceNumber] = useState(createInvoiceNumber);
+  const [description, setDescription] = useState(
+    'Monthly Retainer & Platform Services'
   );
-  const [description, setDescription] = useState('Monthly Retainer & Platform Services');
-  const [currency, setCurrency] = useState(normalizeCurrencyCode(defaultCurrency));
-  const [issueDate, setIssueDate] = useState(getTodayIsoDate());
-  const [dueDate, setDueDate] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 14);
-    return d.toISOString().slice(0, 10);
-  });
+  const [currency, setCurrency] = useState(
+    normalizeCurrencyCode(defaultCurrency)
+  );
+  const [issueDate, setIssueDate] = useState(getTodayIsoDate);
+  const [dueDate, setDueDate] = useState(getDefaultDueDate);
   const [status, setStatus] = useState<'sent' | 'draft'>('sent');
-  const [lineItems, setLineItems] = useState<LineItem[]>([
-    { description: 'Core B2B SaaS Subscription', quantity: 1, unit_price: 12500 },
+  const [lineItems, setLineItems] = useState<LineItemRow[]>(() => [
+    createLineItemRow('Core B2B SaaS Subscription', 1, 12500),
   ]);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Sync currency and ensure a valid default client selection whenever the modal opens
   useEffect(() => {
     if (!open) return;
     setCurrency(normalizeCurrencyCode(defaultCurrency));
@@ -88,27 +119,44 @@ export default function CreateInvoiceModal({
     }
   }, [open, defaultCurrency, clients]);
 
+  useEffect(() => {
+    if (!open || submitting) return;
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [open, submitting, onClose]);
+
   if (!open) return null;
 
   const normalizedCurrency = normalizeCurrencyCode(currency);
+  const selectedClient = clients.find((c) => c.id === selectedClientId) as
+    | (Client & { preferred_locale?: string | null })
+    | undefined;
 
   const totalAmount = lineItems.reduce(
-    (sum, item) => sum + (Number(item.quantity) || 0) * (Number(item.unit_price) || 0),
+    (sum, item) =>
+      sum + (Number(item.quantity) || 0) * (Number(item.unit_price) || 0),
     0
   );
 
   function addLineItem() {
-    setLineItems((prev) => [...prev, { description: '', quantity: 1, unit_price: 0 }]);
+    setLineItems((prev) => [...prev, createLineItemRow('', 1, 0)]);
   }
 
-  function removeLineItem(index: number) {
+  function removeLineItem(rowId: string) {
     if (lineItems.length <= 1) return;
-    setLineItems((prev) => prev.filter((_, i) => i !== index));
+    setLineItems((prev) => prev.filter((item) => item._rowId !== rowId));
   }
 
-  function updateLineItem(index: number, patch: Partial<LineItem>) {
+  function updateLineItem(rowId: string, patch: Partial<LineItem>) {
     setLineItems((prev) =>
-      prev.map((item, i) => (i === index ? { ...item, ...patch } : item))
+      prev.map((item) =>
+        item._rowId === rowId ? { ...item, ...patch } : item
+      )
     );
   }
 
@@ -144,6 +192,14 @@ export default function CreateInvoiceModal({
         return;
       }
 
+      const payloadItems: LineItem[] = lineItems.map(
+        ({ _rowId: _ignored, ...item }) => ({
+          description: item.description.trim(),
+          quantity: Math.max(1, Number(item.quantity) || 1),
+          unit_price: Math.max(0, Number(item.unit_price) || 0),
+        })
+      );
+
       const res = await fetch('/api/invoices', {
         method: 'POST',
         headers: {
@@ -166,7 +222,7 @@ export default function CreateInvoiceModal({
           status,
           issueDate,
           dueDate,
-          lineItems,
+          lineItems: payloadItems,
         }),
       });
 
@@ -186,9 +242,12 @@ export default function CreateInvoiceModal({
         client: payload.client,
         invoice: payload.invoice,
       });
+      setInvoiceNumber(createInvoiceNumber());
+      setDueDate(getDefaultDueDate());
       onClose();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to create invoice.';
+      const msg =
+        err instanceof Error ? err.message : 'Failed to create invoice.';
       setError(msg);
     } finally {
       setSubmitting(false);
@@ -205,34 +264,54 @@ export default function CreateInvoiceModal({
       <div className="glass-panel flex h-full w-full max-w-xl flex-col overflow-hidden border-l border-slate-800/90 bg-slate-950/95">
         <div className="flex items-center justify-between border-b border-slate-800/80 px-6 py-4">
           <div>
-            <h2 id="create-invoice-title" className="text-lg font-semibold text-slate-50">
+            <h2
+              id="create-invoice-title"
+              className="text-lg font-semibold text-slate-50"
+            >
               Create Invoice
             </h2>
             <p className="text-xs text-slate-400">
-              Issue a receivable and attach an automated Paystack payment link
+              Issue a receivable and attach your workspace payment portal link
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
+            disabled={submitting}
             aria-label="Close slide-over"
-            className="rounded-lg p-2 text-slate-400 transition-colors hover:bg-slate-800/70 hover:text-slate-100"
+            className="rounded-lg p-2 text-slate-400 transition-colors hover:bg-slate-800/70 hover:text-slate-100 disabled:opacity-40"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="flex-1 space-y-6 overflow-y-auto px-6 py-5">
+        <form
+          onSubmit={handleSubmit}
+          className="flex-1 space-y-6 overflow-y-auto px-6 py-5"
+        >
           {error && (
-            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
+            >
               {error}
             </div>
           )}
 
           {/* Client selection or inline creation */}
           <section className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-300">Client Details</span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-slate-300">
+                  Client Details
+                </span>
+                {clientMode === 'existing' &&
+                  selectedClient?.preferred_locale && (
+                    <span className="rounded-md border border-slate-800 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-400">
+                      {selectedClient.preferred_locale}
+                    </span>
+                  )}
+              </div>
               {clients.length > 0 && (
                 <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/70 p-0.5">
                   <button
@@ -263,24 +342,24 @@ export default function CreateInvoiceModal({
             </div>
 
             {clientMode === 'existing' && clients.length > 0 ? (
-              <div>
-                <select
-                  value={selectedClientId}
-                  onChange={(e) => setSelectedClientId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3.5 py-2.5 text-sm text-slate-100 focus:border-emerald-500/60 focus:outline-none"
-                >
-                  {clients.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                      {c.company ? ` — ${c.company}` : ''} ({c.email})
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <select
+                value={selectedClientId}
+                onChange={(e) => setSelectedClientId(e.target.value)}
+                className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3.5 py-2.5 text-sm text-slate-100 focus:border-emerald-500/60 focus:outline-none"
+              >
+                {clients.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                    {c.company ? ` — ${c.company}` : ''} ({c.email})
+                  </option>
+                ))}
+              </select>
             ) : (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-xs text-slate-400">Contact Name *</label>
+                  <label className="mb-1 block text-xs text-slate-400">
+                    Contact Name *
+                  </label>
                   <input
                     type="text"
                     required
@@ -291,7 +370,9 @@ export default function CreateInvoiceModal({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-slate-400">Company</label>
+                  <label className="mb-1 block text-xs text-slate-400">
+                    Company
+                  </label>
                   <input
                     type="text"
                     value={clientCompany}
@@ -301,7 +382,9 @@ export default function CreateInvoiceModal({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-slate-400">Billing Email *</label>
+                  <label className="mb-1 block text-xs text-slate-400">
+                    Billing Email *
+                  </label>
                   <input
                     type="email"
                     required
@@ -334,7 +417,9 @@ export default function CreateInvoiceModal({
             </span>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div>
-                <label className="mb-1 block text-xs text-slate-400">Invoice # *</label>
+                <label className="mb-1 block text-xs text-slate-400">
+                  Invoice # *
+                </label>
                 <input
                   type="text"
                   required
@@ -344,7 +429,9 @@ export default function CreateInvoiceModal({
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">Currency</label>
+                <label className="mb-1 block text-xs text-slate-400">
+                  Currency
+                </label>
                 <select
                   value={normalizedCurrency}
                   onChange={(e) => setCurrency(e.target.value)}
@@ -358,10 +445,14 @@ export default function CreateInvoiceModal({
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">Initial Status</label>
+                <label className="mb-1 block text-xs text-slate-400">
+                  Initial Status
+                </label>
                 <select
                   value={status}
-                  onChange={(e) => setStatus(e.target.value as 'sent' | 'draft')}
+                  onChange={(e) =>
+                    setStatus(e.target.value as 'sent' | 'draft')
+                  }
                   className="w-full rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 text-sm text-slate-100 focus:border-emerald-500/60 focus:outline-none"
                 >
                   <option value="sent">Sent (Active Chase)</option>
@@ -371,7 +462,9 @@ export default function CreateInvoiceModal({
             </div>
 
             <div>
-              <label className="mb-1 block text-xs text-slate-400">Summary Description *</label>
+              <label className="mb-1 block text-xs text-slate-400">
+                Summary Description *
+              </label>
               <input
                 type="text"
                 required
@@ -384,7 +477,9 @@ export default function CreateInvoiceModal({
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="mb-1 block text-xs text-slate-400">Issue Date</label>
+                <label className="mb-1 block text-xs text-slate-400">
+                  Issue Date
+                </label>
                 <input
                   type="date"
                   required
@@ -394,7 +489,9 @@ export default function CreateInvoiceModal({
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">Due Date *</label>
+                <label className="mb-1 block text-xs text-slate-400">
+                  Due Date *
+                </label>
                 <input
                   type="date"
                   required
@@ -409,7 +506,9 @@ export default function CreateInvoiceModal({
           {/* Line Items */}
           <section className="space-y-3 border-t border-slate-800/80 pt-5">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-300">Line Items</span>
+              <span className="text-xs font-semibold text-slate-300">
+                Line Items
+              </span>
               <button
                 type="button"
                 onClick={addLineItem}
@@ -421,9 +520,9 @@ export default function CreateInvoiceModal({
             </div>
 
             <div className="space-y-2.5">
-              {lineItems.map((item, idx) => (
+              {lineItems.map((item) => (
                 <div
-                  key={`${idx}-${item.description}`}
+                  key={item._rowId}
                   className="grid grid-cols-12 items-center gap-2 rounded-xl border border-slate-800/70 bg-slate-900/40 p-2.5"
                 >
                   <input
@@ -431,7 +530,9 @@ export default function CreateInvoiceModal({
                     required
                     value={item.description}
                     onChange={(e) =>
-                      updateLineItem(idx, { description: e.target.value })
+                      updateLineItem(item._rowId, {
+                        description: e.target.value,
+                      })
                     }
                     placeholder="Service or deliverable"
                     className="col-span-6 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-600 focus:border-emerald-500/60 focus:outline-none"
@@ -443,7 +544,7 @@ export default function CreateInvoiceModal({
                     required
                     value={item.quantity}
                     onChange={(e) =>
-                      updateLineItem(idx, {
+                      updateLineItem(item._rowId, {
                         quantity: Number.parseInt(e.target.value, 10) || 1,
                       })
                     }
@@ -456,7 +557,7 @@ export default function CreateInvoiceModal({
                     required
                     value={item.unit_price}
                     onChange={(e) =>
-                      updateLineItem(idx, {
+                      updateLineItem(item._rowId, {
                         unit_price: Number.parseFloat(e.target.value) || 0,
                       })
                     }
@@ -464,7 +565,7 @@ export default function CreateInvoiceModal({
                   />
                   <button
                     type="button"
-                    onClick={() => removeLineItem(idx)}
+                    onClick={() => removeLineItem(item._rowId)}
                     disabled={lineItems.length <= 1}
                     aria-label="Remove line item"
                     className="col-span-1 flex items-center justify-center rounded-lg p-1.5 text-slate-500 hover:text-rose-400 disabled:opacity-30"
@@ -476,7 +577,9 @@ export default function CreateInvoiceModal({
             </div>
 
             <div className="flex items-center justify-between rounded-xl border border-slate-800/80 bg-slate-900/60 px-4 py-3">
-              <span className="text-xs font-medium text-slate-400">Invoice Total</span>
+              <span className="text-xs font-medium text-slate-400">
+                Invoice Total
+              </span>
               <span className="font-mono text-lg font-bold tabular-nums text-emerald-400">
                 {formatCurrency(totalAmount, normalizedCurrency)}
               </span>
@@ -487,7 +590,8 @@ export default function CreateInvoiceModal({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-xl border border-slate-800 px-4 py-2 text-xs font-semibold text-slate-300 transition-colors hover:bg-slate-800/60"
+              disabled={submitting}
+              className="rounded-xl border border-slate-800 px-4 py-2 text-xs font-semibold text-slate-300 transition-colors hover:bg-slate-800/60 disabled:opacity-40"
             >
               Cancel
             </button>
