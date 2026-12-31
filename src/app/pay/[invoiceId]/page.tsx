@@ -4,9 +4,11 @@ import { useCallback, useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import {
   AlertTriangle,
+  Building2,
   CalendarClock,
   CheckCircle2,
   CreditCard,
+  ExternalLink,
   Flag,
   Loader2,
   Lock,
@@ -22,17 +24,66 @@ import {
 } from '@/lib/formatters';
 import type { Invoice, LineItem } from '@/lib/types';
 
-const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
+export type PaymentRailType = 'stripe_connect' | 'paystack' | 'manual_link';
+
+export interface PaymentRailPlan {
+  rail: PaymentRailType;
+  connectionId: string | null;
+  mode: 'test' | 'live';
+  currency: string;
+  amountMinor: number;
+  // Stripe Connect
+  accountId?: string;
+  checkoutUrl?: string | null;
+  // Paystack (org-scoped public key; secret stays server-side in Vault)
+  publicKey?: string;
+  reference?: string;
+  // Manual / external fallback
+  bankInstructions?: Record<string, string | number | null | undefined>;
+}
+
+interface PayApiResponse {
+  invoice?: Invoice;
+  plan?: PaymentRailPlan;
+  ok?: boolean;
+  error?: string;
+}
+
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  'BIF',
+  'CLP',
+  'DJF',
+  'GNF',
+  'JPY',
+  'KMF',
+  'KRW',
+  'MGA',
+  'PYG',
+  'RWF',
+  'UGX',
+  'VND',
+  'VUV',
+  'XAF',
+  'XOF',
+  'XPF',
+]);
 
 function normalizeCurrencyCode(raw?: string | null): string {
   const cleaned = (raw ?? 'ZAR').trim().toUpperCase();
   return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'ZAR';
 }
 
-function toPaystackMinorUnits(amount: number, currencyCode: string): number {
+function toMinorUnits(amount: number, currencyCode: string): number {
   const safeAmount = Number.isFinite(amount) ? amount : 0;
   const multiplier = ZERO_DECIMAL_CURRENCIES.has(currencyCode) ? 1 : 100;
   return Math.round(safeAmount * multiplier);
+}
+
+function getRailBadgeLabel(plan: PaymentRailPlan | null): string {
+  if (!plan) return 'Secured Multi-Rail Portal';
+  if (plan.rail === 'stripe_connect') return 'Secured Stripe Connect';
+  if (plan.rail === 'paystack') return 'Secured Paystack Checkout';
+  return 'Bank Transfer / Payment Link';
 }
 
 export default function PublicInvoicePayPage() {
@@ -40,12 +91,16 @@ export default function PublicInvoicePayPage() {
   const invoiceId = params?.invoiceId?.trim();
 
   const [invoice, setInvoice] = useState<Invoice | null>(null);
+  const [paymentPlan, setPaymentPlan] = useState<PaymentRailPlan | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Paystack checkout state
+  // Checkout / settlement state
   const [paying, setPaying] = useState(false);
   const [paymentMessage, setPaymentMessage] = useState<string | null>(null);
+  const [showManualModal, setShowManualModal] = useState(false);
+  const [manualRef, setManualRef] = useState('');
+  const [savingManual, setSavingManual] = useState(false);
 
   // Promise to pay later
   const [promiseDate, setPromiseDate] = useState('');
@@ -67,7 +122,7 @@ export default function PublicInvoicePayPage() {
       const res = await fetch(`/api/pay/${encodeURIComponent(invoiceId)}`, {
         cache: 'no-store',
       });
-      const json = (await res.json()) as { invoice?: Invoice; error?: string };
+      const json = (await res.json()) as PayApiResponse;
 
       if (!res.ok || !json.invoice) {
         setError(json.error || 'Invoice not found.');
@@ -75,6 +130,7 @@ export default function PublicInvoicePayPage() {
       }
 
       setInvoice(json.invoice);
+      setPaymentPlan(json.plan ?? null);
       setPromiseDate(json.invoice.promised_pay_date || '');
       setDisputeNote(json.invoice.dispute_note || '');
     } catch (err) {
@@ -89,62 +145,101 @@ export default function PublicInvoicePayPage() {
   }, [loadInvoice]);
 
   useEffect(() => {
-    if (!showIssueModal) return;
+    if (!showIssueModal && !showManualModal) return;
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         setShowIssueModal(false);
+        setShowManualModal(false);
       }
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showIssueModal]);
+  }, [showIssueModal, showManualModal]);
 
-  async function handlePayNow() {
+  async function confirmPaymentOnServer(
+    provider: PaymentRailType,
+    reference: string,
+    connectionId: string | null
+  ) {
     if (!invoice) return;
 
-    const publicKey = process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY?.trim();
-    if (!publicKey || publicKey.includes('your_paystack_public_key')) {
+    const confirmRes = await fetch(
+      `/api/pay/${encodeURIComponent(invoice.id)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'confirm_payment',
+          provider,
+          connection_id: connectionId,
+          reference,
+        }),
+      }
+    );
+    const confirmJson = (await confirmRes.json()) as PayApiResponse;
+    if (!confirmRes.ok) {
       setError(
-        'NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY is not configured. Add your Paystack public key to enable live checkout.'
+        confirmJson.error ||
+          'Payment was submitted; webhook reconciliation is still pending.'
       );
-      return;
+      return false;
     }
 
-    setError(null);
-    setPaymentMessage(null);
-    setPaying(true);
+    setPaymentMessage(`Payment confirmed (Ref: ${reference}).`);
+    await loadInvoice();
+    return true;
+  }
+
+  async function startPaystackCheckout(
+    currentInvoice: Invoice,
+    plan: PaymentRailPlan
+  ) {
+    const currencyCode = normalizeCurrencyCode(currentInvoice.currency);
+    const publicKey =
+      plan.publicKey?.trim() ||
+      process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY?.trim();
+
+    if (!publicKey || publicKey.includes('your_paystack_public_key')) {
+      setError(
+        'No Paystack public key is configured for this workspace. Use bank transfer or contact billing.'
+      );
+      setPaying(false);
+      return;
+    }
 
     const resetTimer = window.setTimeout(() => {
       setPaying(false);
     }, 60000);
 
     try {
-      // Dynamic client-side import guarantees @paystack/inline-js never runs during Next.js SSR
       const PaystackPop = (await import('@paystack/inline-js')).default;
       const paystack = new PaystackPop();
 
-      const currencyCode = normalizeCurrencyCode(invoice.currency);
-      const safeInvNum = invoice.invoice_number.replace(/[^a-zA-Z0-9.-]/g, '');
-      const reference = `IF-${safeInvNum}-${Date.now()}`;
-      const amountInMinorUnits = toPaystackMinorUnits(
-        Number(invoice.amount),
-        currencyCode
+      const safeInvNum = currentInvoice.invoice_number.replace(
+        /[^a-zA-Z0-9.-]/g,
+        ''
       );
+      const reference = plan.reference || `IF-${safeInvNum}-${Date.now()}`;
+      const amountInMinorUnits =
+        plan.amountMinor > 0
+          ? plan.amountMinor
+          : toMinorUnits(Number(currentInvoice.amount), currencyCode);
 
       paystack.newTransaction({
         key: publicKey,
-        email: invoice.client?.email?.trim() || 'billing@invoiceflow.app',
+        email: currentInvoice.client?.email?.trim() || 'billing@invoiceflow.app',
         amount: amountInMinorUnits,
         currency: currencyCode,
         reference,
         metadata: {
-          invoice_id: invoice.id,
-          invoice_number: invoice.invoice_number,
+          invoice_id: currentInvoice.id,
+          invoice_number: currentInvoice.invoice_number,
+          connection_id: plan.connectionId,
           custom_fields: [
             {
               display_name: 'Invoice Number',
               variable_name: 'invoice_number',
-              value: invoice.invoice_number,
+              value: currentInvoice.invoice_number,
             },
           ],
         },
@@ -152,30 +247,7 @@ export default function PublicInvoicePayPage() {
           window.clearTimeout(resetTimer);
           const finalRef = transaction.reference || reference;
           try {
-            const confirmRes = await fetch(
-              `/api/pay/${encodeURIComponent(invoice.id)}`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  action: 'confirm_payment',
-                  reference: finalRef,
-                }),
-              }
-            );
-            const confirmJson = (await confirmRes.json()) as {
-              ok?: boolean;
-              error?: string;
-            };
-            if (!confirmRes.ok) {
-              setError(
-                confirmJson.error ||
-                  'Payment captured by Paystack; webhook reconciliation is pending.'
-              );
-            } else {
-              setPaymentMessage(`Payment confirmed (Ref: ${finalRef}).`);
-              await loadInvoice();
-            }
+            await confirmPaymentOnServer('paystack', finalRef, plan.connectionId);
           } finally {
             setPaying(false);
           }
@@ -193,9 +265,92 @@ export default function PublicInvoicePayPage() {
     } catch (err) {
       window.clearTimeout(resetTimer);
       setError(
-        err instanceof Error ? err.message : 'Unable to initialize Paystack checkout.'
+        err instanceof Error
+          ? err.message
+          : 'Unable to initialize Paystack checkout.'
       );
       setPaying(false);
+    }
+  }
+
+  async function handlePayNow() {
+    if (!invoice) return;
+
+    setError(null);
+    setPaymentMessage(null);
+    setPaying(true);
+
+    try {
+      // Request a fresh server-resolved rail plan & payment attempt reference
+      const initRes = await fetch(
+        `/api/pay/${encodeURIComponent(invoice.id)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'initiate_payment' }),
+        }
+      );
+      const initJson = (await initRes.json()) as PayApiResponse;
+      const plan = initJson.plan ?? paymentPlan;
+
+      if (!initRes.ok || !plan) {
+        setError(initJson.error || 'Unable to initialize payment rail.');
+        setPaying(false);
+        return;
+      }
+
+      setPaymentPlan(plan);
+
+      if (plan.rail === 'stripe_connect') {
+        if (!plan.checkoutUrl) {
+          setError(
+            'Stripe Connect checkout link is unavailable for this invoice.'
+          );
+          setPaying(false);
+          return;
+        }
+        window.location.assign(plan.checkoutUrl);
+        return;
+      }
+
+      if (plan.rail === 'paystack') {
+        await startPaystackCheckout(invoice, plan);
+        return;
+      }
+
+      // manual_link fallback
+      if (plan.checkoutUrl) {
+        window.open(plan.checkoutUrl, '_blank', 'noopener,noreferrer');
+      }
+      setShowManualModal(true);
+      setPaying(false);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to start payment.'
+      );
+      setPaying(false);
+    }
+  }
+
+  async function handleManualSubmit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!invoice || !manualRef.trim()) return;
+
+    setSavingManual(true);
+    setError(null);
+
+    try {
+      const ok = await confirmPaymentOnServer(
+        'manual_link',
+        manualRef.trim(),
+        paymentPlan?.connectionId ?? null
+      );
+      if (ok) {
+        setShowManualModal(false);
+        setManualRef('');
+      }
+    } finally {
+      setSavingManual(false);
     }
   }
 
@@ -216,7 +371,7 @@ export default function PublicInvoicePayPage() {
           promised_pay_date: promiseDate,
         }),
       });
-      const json = (await res.json()) as { ok?: boolean; error?: string };
+      const json = (await res.json()) as PayApiResponse;
 
       if (!res.ok) {
         setError(json.error || 'Could not save payment commitment.');
@@ -251,7 +406,7 @@ export default function PublicInvoicePayPage() {
           dispute_note: disputeNote.trim(),
         }),
       });
-      const json = (await res.json()) as { ok?: boolean; error?: string };
+      const json = (await res.json()) as PayApiResponse;
 
       if (!res.ok) {
         setError(json.error || 'Could not submit issue report.');
@@ -286,9 +441,12 @@ export default function PublicInvoicePayPage() {
       <main className="flex min-h-screen items-center justify-center px-4">
         <div className="glass-panel max-w-md rounded-2xl p-8 text-center">
           <AlertTriangle className="mx-auto mb-3 h-8 w-8 text-amber-400" />
-          <h1 className="text-lg font-semibold text-slate-100">Invoice Unavailable</h1>
+          <h1 className="text-lg font-semibold text-slate-100">
+            Invoice Unavailable
+          </h1>
           <p className="mt-2 text-xs leading-relaxed text-slate-400">
-            {error || 'This payment link is invalid or the invoice could not be retrieved.'}
+            {error ||
+              'This payment link is invalid or the invoice could not be retrieved.'}
           </p>
         </div>
       </main>
@@ -310,6 +468,10 @@ export default function PublicInvoicePayPage() {
   const isPaid = invoice.status === 'paid';
   const isCancelled = invoice.status === 'cancelled';
   const daysOver = getDaysOverdue(invoice.due_date);
+  const activeRail = paymentPlan?.rail ?? 'paystack';
+  const bankEntries = Object.entries(paymentPlan?.bankInstructions ?? {}).filter(
+    ([, v]) => v !== null && v !== undefined && String(v).trim() !== ''
+  );
 
   return (
     <main className="mx-auto min-h-screen max-w-3xl px-4 py-10 sm:px-6">
@@ -320,7 +482,7 @@ export default function PublicInvoicePayPage() {
         </div>
         <div className="flex items-center gap-1.5 text-xs text-slate-400">
           <Lock className="h-3.5 w-3.5 text-emerald-400" />
-          <span>Secured Paystack Portal</span>
+          <span>{getRailBadgeLabel(paymentPlan)}</span>
         </div>
       </div>
 
@@ -359,7 +521,9 @@ export default function PublicInvoicePayPage() {
         {/* Invoice Header */}
         <div className="flex flex-col justify-between gap-4 border-b border-slate-800/80 px-6 py-6 sm:flex-row sm:items-start">
           <div>
-            <p className="text-xs font-medium text-slate-400">Invoice Reference</p>
+            <p className="text-xs font-medium text-slate-400">
+              Invoice Reference
+            </p>
             <h1 className="mt-1 font-mono text-2xl font-bold text-slate-50">
               {invoice.invoice_number}
             </h1>
@@ -432,14 +596,18 @@ export default function PublicInvoicePayPage() {
                 <tr>
                   <th className="px-4 py-2.5 font-medium">Item</th>
                   <th className="px-4 py-2.5 text-right font-medium">Qty</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Unit Price</th>
+                  <th className="px-4 py-2.5 text-right font-medium">
+                    Unit Price
+                  </th>
                   <th className="px-4 py-2.5 text-right font-medium">Total</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
                 {lineItems.map((item, idx) => (
                   <tr key={`${item.description}-${idx}`}>
-                    <td className="px-4 py-3 text-slate-200">{item.description}</td>
+                    <td className="px-4 py-3 text-slate-200">
+                      {item.description}
+                    </td>
                     <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-300">
                       {item.quantity}
                     </td>
@@ -523,7 +691,7 @@ export default function PublicInvoicePayPage() {
             </p>
           ) : (
             <div className="space-y-5">
-              {/* Primary CTA: Paystack Checkout */}
+              {/* Primary CTA: Resolved Rail Checkout */}
               <button
                 type="button"
                 disabled={paying}
@@ -532,15 +700,61 @@ export default function PublicInvoicePayPage() {
               >
                 {paying ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
+                ) : activeRail === 'manual_link' ? (
+                  <Building2 className="h-4 w-4" />
                 ) : (
                   <CreditCard className="h-4 w-4" />
                 )}
                 <span>
                   {paying
-                    ? 'Launching Paystack Checkout...'
-                    : `Pay Now · ${formatCurrency(Number(invoice.amount), currencyCode)}`}
+                    ? 'Preparing Checkout...'
+                    : activeRail === 'stripe_connect'
+                      ? `Pay via Stripe · ${formatCurrency(Number(invoice.amount), currencyCode)}`
+                      : activeRail === 'manual_link'
+                        ? `View Transfer Details / Log Payment · ${formatCurrency(Number(invoice.amount), currencyCode)}`
+                        : `Pay Now · ${formatCurrency(Number(invoice.amount), currencyCode)}`}
                 </span>
               </button>
+
+              {/* Manual Link / Bank Instructions Panel */}
+              {activeRail === 'manual_link' &&
+                (paymentPlan?.checkoutUrl || bankEntries.length > 0) && (
+                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-200">
+                        Direct Settlement Instructions
+                      </span>
+                      {paymentPlan?.checkoutUrl && (
+                        <a
+                          href={paymentPlan.checkoutUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-medium text-emerald-400 hover:text-emerald-300"
+                        >
+                          <span>Open External Link</span>
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                      )}
+                    </div>
+                    {bankEntries.length > 0 && (
+                      <dl className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {bankEntries.map(([key, value]) => (
+                          <div
+                            key={key}
+                            className="rounded-lg border border-slate-800/80 bg-slate-950/60 px-3 py-2"
+                          >
+                            <dt className="text-[11px] capitalize text-slate-500">
+                              {key.replaceAll('_', ' ')}
+                            </dt>
+                            <dd className="mt-0.5 font-mono text-slate-200">
+                              {String(value)}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    )}
+                  </div>
+                )}
 
               {/* Secondary Workflows: Promise to Pay Later & Report an Issue */}
               <div className="grid grid-cols-1 gap-4 pt-2 sm:grid-cols-2">
@@ -585,8 +799,8 @@ export default function PublicInvoicePayPage() {
                       <span>Discrepancy or PO Question?</span>
                     </div>
                     <p className="mt-1 text-[11px] text-slate-400">
-                      Notify {invoice.organization?.name} directly and pause reminders
-                      while reviewed.
+                      Notify {invoice.organization?.name} directly and pause
+                      reminders while reviewed.
                     </p>
                   </div>
                   <button
@@ -602,6 +816,69 @@ export default function PublicInvoicePayPage() {
           )}
         </div>
       </article>
+
+      {/* Manual Transfer Reference Modal */}
+      {showManualModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="manual-payment-title"
+        >
+          <div className="glass-panel w-full max-w-md rounded-2xl bg-slate-950/95 p-6 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h2
+                id="manual-payment-title"
+                className="text-base font-semibold text-slate-50"
+              >
+                Submit Payment Reference
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowManualModal(false)}
+                aria-label="Close payment reference modal"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              Completed an EFT, wire, or external checkout? Enter the reference
+              for {invoice.organization?.name} to reconcile.
+            </p>
+            <form onSubmit={handleManualSubmit} className="mt-4 space-y-4">
+              <input
+                type="text"
+                required
+                minLength={3}
+                value={manualRef}
+                onChange={(e) => setManualRef(e.target.value)}
+                placeholder="Example: EFT-20261231-8841"
+                className="w-full rounded-xl border border-slate-800 bg-slate-900/70 px-3 py-2.5 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-emerald-500/60 focus:outline-none"
+              />
+              <div className="flex justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowManualModal(false)}
+                  className="rounded-xl border border-slate-800 px-4 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800/60"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingManual}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-60"
+                >
+                  {savingManual && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
+                  <span>Record Reference</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Report an Issue Modal */}
       {showIssueModal && (
@@ -629,8 +906,8 @@ export default function PublicInvoicePayPage() {
               </button>
             </div>
             <p className="mt-1 text-xs text-slate-400">
-              Your note will be surfaced to {invoice.organization?.name} and automated
-              email chasers will be paused.
+              Your note will be surfaced to {invoice.organization?.name} and
+              automated email chasers will be paused.
             </p>
             <form onSubmit={handleIssueSubmit} className="mt-4 space-y-4">
               <textarea
@@ -655,7 +932,9 @@ export default function PublicInvoicePayPage() {
                   disabled={savingDispute}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
                 >
-                  {savingDispute && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {savingDispute && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
                   <span>Submit Issue</span>
                 </button>
               </div>

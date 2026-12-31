@@ -25,7 +25,9 @@ interface PaystackCustomerObject {
 
 interface PaystackWebhookPayload {
   event?: string;
+  id?: string | number;
   data?: {
+    id?: string | number;
     reference?: string;
     paid_at?: string;
     amount?: number;
@@ -38,6 +40,7 @@ interface PaystackWebhookPayload {
       invoice_id?: string;
       invoice_number?: string;
       organization_id?: string;
+      connection_id?: string;
       tier?: PlanTier;
       interval?: BillingInterval;
       custom_fields?: PaystackCustomField[];
@@ -45,9 +48,35 @@ interface PaystackWebhookPayload {
   };
 }
 
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  'BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA',
+  'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF',
+]);
+
 function normalizeCurrencyCode(raw?: string | null): string {
   const cleaned = (raw ?? 'ZAR').trim().toUpperCase();
   return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'ZAR';
+}
+
+function toMinorUnits(amountMajor: number, currencyCode: string): number {
+  const multiplier = ZERO_DECIMAL_CURRENCIES.has(currencyCode) ? 1 : 100;
+  return Math.round(amountMajor * multiplier);
+}
+
+function buildProviderEventId(rawBody: string, payload: PaystackWebhookPayload): string {
+  const explicitId =
+    payload.id ??
+    payload.data?.id ??
+    payload.data?.reference ??
+    payload.data?.subscription_code;
+
+  if (explicitId !== undefined && explicitId !== null && String(explicitId).trim() !== '') {
+    return `${payload.event ?? 'event'}:${String(explicitId).trim()}`;
+  }
+
+  // Fallback digest when Paystack omits an event ID so retries still deduplicate
+  const digest = crypto.createHash('sha256').update(rawBody).digest('hex');
+  return `${payload.event ?? 'event'}:sha256:${digest}`;
 }
 
 function extractInvoiceId(payload: PaystackWebhookPayload): string | undefined {
@@ -130,10 +159,7 @@ async function syncOrganizationSubscription(params: {
       .select('id, plan_tier, subscription_status')
       .maybeSingle();
 
-    if (error) {
-      console.error('[paystack/webhook] Failed updating org by id:', error.message);
-      throw new Error(error.message);
-    }
+    if (error) throw new Error(error.message);
     if (data) return data;
   }
 
@@ -145,13 +171,7 @@ async function syncOrganizationSubscription(params: {
       .select('id, plan_tier, subscription_status')
       .maybeSingle();
 
-    if (error) {
-      console.error(
-        '[paystack/webhook] Failed updating org by customer_code:',
-        error.message
-      );
-      throw new Error(error.message);
-    }
+    if (error) throw new Error(error.message);
     if (data) return data;
   }
 
@@ -163,28 +183,17 @@ async function syncOrganizationSubscription(params: {
       .select('id, plan_tier, subscription_status')
       .maybeSingle();
 
-    if (error) {
-      console.error(
-        '[paystack/webhook] Failed updating org by contact_email:',
-        error.message
-      );
-      throw new Error(error.message);
-    }
+    if (error) throw new Error(error.message);
     if (data) return data;
   }
-
-  console.warn('[paystack/webhook] No matching organization found for subscription sync', {
-    organizationId: trimmedOrgId || null,
-    customerCode: trimmedCustomerCode || null,
-    customerEmail: normalizedEmail || null,
-    planCode: planCode || null,
-    status,
-  });
 
   return null;
 }
 
 export async function POST(request: NextRequest) {
+  let webhookEventId: string | null = null;
+  const supabaseAdmin = getSupabaseAdmin();
+
   try {
     const secretKey = process.env.PAYSTACK_SECRET_KEY?.trim();
     if (!secretKey || secretKey.includes('your_paystack_secret_key')) {
@@ -223,9 +232,63 @@ export async function POST(request: NextRequest) {
     }
 
     const event = payload.event ?? 'unknown';
-    const supabaseAdmin = getSupabaseAdmin();
+    const providerEventId = buildProviderEventId(rawBody, payload);
+    const mode = payload.data?.reference?.startsWith('test_') ? 'test' : 'live';
+    const orgIdFromMeta = payload.data?.metadata?.organization_id?.trim() || null;
+    const connectionIdFromMeta = payload.data?.metadata?.connection_id?.trim() || null;
 
-    // 1. Subscription lifecycle events
+    // 1. Idempotency gate on (provider, provider_event_id)
+    const { data: insertedEvent, error: insertEventErr } = await supabaseAdmin
+      .from('webhook_events')
+      .upsert(
+        {
+          provider: 'paystack',
+          provider_event_id: providerEventId,
+          mode,
+          organization_id: orgIdFromMeta,
+          connection_id: connectionIdFromMeta,
+          event_type: event,
+          signature_verified: true,
+          process_status: 'received',
+          payload: payload as unknown as Record<string, unknown>,
+        },
+        { onConflict: 'provider,provider_event_id', ignoreDuplicates: true }
+      )
+      .select('id, process_status')
+      .maybeSingle();
+
+    if (insertEventErr) {
+      return NextResponse.json({ error: insertEventErr.message }, { status: 500 });
+    }
+
+    if (!insertedEvent) {
+      const { data: existingEvent } = await supabaseAdmin
+        .from('webhook_events')
+        .select('id, process_status, attempt_count')
+        .eq('provider', 'paystack')
+        .eq('provider_event_id', providerEventId)
+        .maybeSingle();
+
+      if (existingEvent?.process_status === 'processed') {
+        return NextResponse.json({
+          received: true,
+          duplicate: true,
+          event,
+        });
+      }
+
+      if (existingEvent) {
+        webhookEventId = existingEvent.id;
+        await supabaseAdmin
+          .from('webhook_events')
+          .update({ attempt_count: (existingEvent.attempt_count ?? 1) + 1 })
+          .eq('id', existingEvent.id);
+      }
+    } else {
+      webhookEventId = insertedEvent.id;
+    }
+
+    // 2. Subscription lifecycle events
     if (event === 'subscription.create') {
       const updatedOrg = await syncOrganizationSubscription({
         supabaseAdmin,
@@ -239,11 +302,18 @@ export async function POST(request: NextRequest) {
         status: 'active',
       });
 
-      return NextResponse.json({
-        received: true,
-        event,
-        organization: updatedOrg,
-      });
+      if (webhookEventId) {
+        await supabaseAdmin
+          .from('webhook_events')
+          .update({
+            organization_id: updatedOrg?.id ?? orgIdFromMeta,
+            process_status: 'processed',
+            processed_at: new Date().toISOString(),
+          })
+          .eq('id', webhookEventId);
+      }
+
+      return NextResponse.json({ received: true, event, organization: updatedOrg });
     }
 
     if (event === 'invoice.payment_failed') {
@@ -257,11 +327,18 @@ export async function POST(request: NextRequest) {
         status: 'past_due',
       });
 
-      return NextResponse.json({
-        received: true,
-        event,
-        organization: updatedOrg,
-      });
+      if (webhookEventId) {
+        await supabaseAdmin
+          .from('webhook_events')
+          .update({
+            organization_id: updatedOrg?.id ?? orgIdFromMeta,
+            process_status: 'processed',
+            processed_at: new Date().toISOString(),
+          })
+          .eq('id', webhookEventId);
+      }
+
+      return NextResponse.json({ received: true, event, organization: updatedOrg });
     }
 
     if (event === 'subscription.disable') {
@@ -275,26 +352,41 @@ export async function POST(request: NextRequest) {
         status: 'cancelled',
       });
 
-      return NextResponse.json({
-        received: true,
-        event,
-        organization: updatedOrg,
-      });
+      if (webhookEventId) {
+        await supabaseAdmin
+          .from('webhook_events')
+          .update({
+            organization_id: updatedOrg?.id ?? orgIdFromMeta,
+            process_status: 'processed',
+            processed_at: new Date().toISOString(),
+          })
+          .eq('id', webhookEventId);
+      }
+
+      return NextResponse.json({ received: true, event, organization: updatedOrg });
     }
 
     if (event !== 'charge.success') {
+      if (webhookEventId) {
+        await supabaseAdmin
+          .from('webhook_events')
+          .update({
+            process_status: 'ignored',
+            processed_at: new Date().toISOString(),
+          })
+          .eq('id', webhookEventId);
+      }
       return NextResponse.json({ received: true, ignored: event });
     }
 
-    // 2. If charge.success includes a plan or subscription metadata, sync organization tier
+    // 3. Optional SaaS subscription sync on charge.success
     const planCode = extractPlanCode(payload);
-    const orgIdFromMeta = payload.data?.metadata?.organization_id;
     let updatedSubscriptionOrg = null;
 
     if (planCode || orgIdFromMeta || payload.data?.metadata?.tier) {
       updatedSubscriptionOrg = await syncOrganizationSubscription({
         supabaseAdmin,
-        organizationId: orgIdFromMeta,
+        organizationId: orgIdFromMeta ?? undefined,
         customerEmail: payload.data?.customer?.email,
         customerCode: payload.data?.customer?.customer_code,
         subscriptionCode: payload.data?.subscription_code,
@@ -305,23 +397,27 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // 3. Handle one-off client invoice payment when invoice_id or matching paystack_reference exists
+    // 4. Client invoice settlement
     const reference = payload.data?.reference?.trim();
     const invoiceId = extractInvoiceId(payload);
     const paidAt = payload.data?.paid_at || new Date().toISOString();
 
     if (!invoiceId && !reference) {
-      if (updatedSubscriptionOrg) {
-        return NextResponse.json({
-          received: true,
-          event,
-          organization: updatedSubscriptionOrg,
-        });
+      if (webhookEventId) {
+        await supabaseAdmin
+          .from('webhook_events')
+          .update({
+            organization_id: updatedSubscriptionOrg?.id ?? orgIdFromMeta,
+            process_status: updatedSubscriptionOrg ? 'processed' : 'ignored',
+            processed_at: new Date().toISOString(),
+          })
+          .eq('id', webhookEventId);
       }
-      return NextResponse.json(
-        { error: 'Missing invoice_id metadata and payment reference.' },
-        { status: 400 }
-      );
+      return NextResponse.json({
+        received: true,
+        matched: false,
+        organization: updatedSubscriptionOrg,
+      });
     }
 
     const { data: existingInvoice, error: lookupError } = invoiceId
@@ -330,6 +426,7 @@ export async function POST(request: NextRequest) {
           .select(
             `
             id,
+            organization_id,
             invoice_number,
             amount,
             currency,
@@ -347,6 +444,7 @@ export async function POST(request: NextRequest) {
           .select(
             `
             id,
+            organization_id,
             invoice_number,
             amount,
             currency,
@@ -361,10 +459,20 @@ export async function POST(request: NextRequest) {
           .maybeSingle();
 
     if (lookupError) {
-      return NextResponse.json({ error: lookupError.message }, { status: 500 });
+      throw new Error(lookupError.message);
     }
 
     if (!existingInvoice) {
+      if (webhookEventId) {
+        await supabaseAdmin
+          .from('webhook_events')
+          .update({
+            organization_id: updatedSubscriptionOrg?.id ?? orgIdFromMeta,
+            process_status: 'ignored',
+            processed_at: new Date().toISOString(),
+          })
+          .eq('id', webhookEventId);
+      }
       return NextResponse.json({
         received: true,
         matched: false,
@@ -376,26 +484,55 @@ export async function POST(request: NextRequest) {
     if (payload.data?.currency) {
       const paidCurrency = normalizeCurrencyCode(payload.data.currency);
       if (paidCurrency !== expectedCurrency) {
-        return NextResponse.json(
-          {
-            error: `Payment currency mismatch: expected ${expectedCurrency}, received ${paidCurrency}.`,
-          },
-          { status: 400 }
+        throw new Error(
+          `Payment currency mismatch: expected ${expectedCurrency}, received ${paidCurrency}.`
         );
       }
     }
 
     if (typeof payload.data?.amount === 'number') {
-      const expectedMinorUnits = Math.round(Number(existingInvoice.amount) * 100);
+      const expectedMinorUnits = toMinorUnits(
+        Number(existingInvoice.amount),
+        expectedCurrency
+      );
       if (payload.data.amount < expectedMinorUnits) {
-        return NextResponse.json(
-          { error: 'Paid amount is less than the invoice total.' },
-          { status: 400 }
-        );
+        throw new Error('Paid amount is less than the invoice total.');
       }
     }
 
+    if (reference) {
+      await supabaseAdmin
+        .from('invoice_payment_attempts')
+        .upsert(
+          {
+            invoice_id: existingInvoice.id,
+            organization_id: existingInvoice.organization_id,
+            connection_id: connectionIdFromMeta,
+            provider: 'paystack',
+            provider_reference: reference,
+            amount_minor:
+              typeof payload.data?.amount === 'number'
+                ? payload.data.amount
+                : toMinorUnits(Number(existingInvoice.amount), expectedCurrency),
+            currency: expectedCurrency,
+            status: 'succeeded',
+            last_webhook_event_id: webhookEventId,
+          },
+          { onConflict: 'provider,provider_reference' }
+        );
+    }
+
     if (existingInvoice.status === 'paid') {
+      if (webhookEventId) {
+        await supabaseAdmin
+          .from('webhook_events')
+          .update({
+            organization_id: existingInvoice.organization_id,
+            process_status: 'processed',
+            processed_at: new Date().toISOString(),
+          })
+          .eq('id', webhookEventId);
+      }
       return NextResponse.json({
         received: true,
         event: 'charge.success',
@@ -415,7 +552,7 @@ export async function POST(request: NextRequest) {
       .update({
         status: 'paid',
         paid_at: paidAt,
-        paystack_reference: reference ?? null,
+        paystack_reference: reference ?? existingInvoice.paystack_reference ?? null,
         promised_pay_date: null,
         dispute_note: null,
       })
@@ -424,7 +561,18 @@ export async function POST(request: NextRequest) {
       .maybeSingle();
 
     if (updateError) {
-      return NextResponse.json({ error: updateError.message }, { status: 500 });
+      throw new Error(updateError.message);
+    }
+
+    if (webhookEventId) {
+      await supabaseAdmin
+        .from('webhook_events')
+        .update({
+          organization_id: existingInvoice.organization_id,
+          process_status: 'processed',
+          processed_at: new Date().toISOString(),
+        })
+        .eq('id', webhookEventId);
     }
 
     const clientRecord = Array.isArray(existingInvoice.client)
@@ -469,6 +617,15 @@ export async function POST(request: NextRequest) {
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Webhook processing failed.';
+    if (webhookEventId) {
+      await supabaseAdmin
+        .from('webhook_events')
+        .update({
+          process_status: 'failed',
+          error_message: message,
+        })
+        .eq('id', webhookEventId);
+    }
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }
